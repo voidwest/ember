@@ -1013,7 +1013,8 @@ mod tests {
     }
 
     fn temp_path(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("ember-store-test-{tag}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("ember-store-test-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir.join("app-state.v2.json")
     }
@@ -1021,7 +1022,12 @@ mod tests {
     fn write_as_old_build(path: &Path, store: &AppStore) {
         let mut val = serde_json::to_value(store).unwrap();
         let obj = val.as_object_mut().unwrap();
-        for k in ["schema_minor", "last_run_number", "deleted_runs", "legacy_imported"] {
+        for k in [
+            "schema_minor",
+            "last_run_number",
+            "deleted_runs",
+            "legacy_imported",
+        ] {
             obj.remove(k);
         }
         for r in obj["runs"].as_array_mut().unwrap() {
@@ -1033,7 +1039,11 @@ mod tests {
     }
 
     fn keys(store: &AppStore) -> Vec<(u64, i64)> {
-        store.runs.iter().map(|r| (r.number, r.finished_at)).collect()
+        store
+            .runs
+            .iter()
+            .map(|r| (r.number, r.finished_at))
+            .collect()
     }
 
     #[test]
@@ -1049,11 +1059,20 @@ mod tests {
         s.touch_model("/a.gguf", 20);
         s.touch_model("/b.gguf", 5);
         s.draft = Some(draft(1, "d"));
-        assert_eq!((s.generation(), s.models.len(), s.model_last_used("/a.gguf")), (g0, 2, Some(20)));
+        assert_eq!(
+            (s.generation(), s.models.len(), s.model_last_used("/a.gguf")),
+            (g0, 2, Some(20))
+        );
         s.push_run(run(1, 100, false));
         s.push_run(run(2, 200, false));
         s.push_run(run(3, 50, true));
-        assert_eq!(s.runs_ordered().iter().map(|r| r.number).collect::<Vec<_>>(), vec![3, 2, 1]);
+        assert_eq!(
+            s.runs_ordered()
+                .iter()
+                .map(|r| r.number)
+                .collect::<Vec<_>>(),
+            vec![3, 2, 1]
+        );
         let g1 = s.generation();
         assert_ne!(g1, g0);
         assert!(!s.remove_run(99) && s.generation() == g1);
@@ -1074,7 +1093,10 @@ mod tests {
         for i in 0..(MAX_RUNS + 25) {
             bounded.push_run(run(i as u64, i as i64, false));
         }
-        assert_eq!((bounded.runs.len(), bounded.runs[0].number), (MAX_RUNS, (MAX_RUNS + 24) as u64));
+        assert_eq!(
+            (bounded.runs.len(), bounded.runs[0].number),
+            (MAX_RUNS, (MAX_RUNS + 24) as u64)
+        );
         let mut tombs = AppStore::default();
         for i in 0..(MAX_TOMBSTONES as u64 + 10) {
             tombs.push_run(run(i + 1, i as i64, false));
@@ -1093,27 +1115,49 @@ mod tests {
         let mut store = AppStore::default();
         let mut r = run(1, 1_700_000_000, false);
         r.result = Some(RecordResult {
-            baseline_text: "Paris.".into(), intervention_text: "fog".into(),
-            layers: vec![RecordLayer { layer: 7, relative_l2: Some(1.25), cosine: None }],
-            tokens: vec![RecordToken { position: 1, baseline: Some("Paris".into()), intervention: Some("fog".into()), differs: true }],
-            first_layer_divergence: Some(7), peak_layer: Some(7), peak_relative_l2: Some(1.25), tokens_equal: false,
+            baseline_text: "Paris.".into(),
+            intervention_text: "fog".into(),
+            layers: vec![RecordLayer {
+                layer: 7,
+                relative_l2: Some(1.25),
+                cosine: None,
+            }],
+            tokens: vec![RecordToken {
+                position: 1,
+                baseline: Some("Paris".into()),
+                intervention: Some("fog".into()),
+                differs: true,
+            }],
+            first_layer_divergence: Some(7),
+            peak_layer: Some(7),
+            peak_relative_l2: Some(1.25),
+            tokens_equal: false,
         });
         store.push_run(r);
         store.touch_model("/m.gguf", 100);
         store.draft = Some(draft(4, "half"));
         store.write(&path).unwrap();
         let read = load(&path).unwrap();
-        assert_eq!((read.runs, read.models, read.draft), (store.runs, store.models, store.draft));
+        assert_eq!(
+            (read.runs, read.models, read.draft),
+            (store.runs, store.models, store.draft)
+        );
 
         // Newer minor reads read-only; newer major & corrupt fail Incompatible
         let text = std::fs::read_to_string(&path).unwrap();
-        let minor = text.replace(&format!("\"schema_minor\": {STORE_SCHEMA_MINOR}"), "\"schema_minor\": 99, \"future\": true");
+        let minor = text.replace(
+            &format!("\"schema_minor\": {STORE_SCHEMA_MINOR}"),
+            "\"schema_minor\": 99, \"future\": true",
+        );
         std::fs::write(&path, &minor).unwrap();
         let newer = load(&path).unwrap();
         assert!(newer.written_by_newer_build() && newer.save_merged(&path).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), minor);
 
-        let major = text.replace(&format!("\"schema_version\": {STORE_SCHEMA_MAJOR}"), "\"schema_version\": 99");
+        let major = text.replace(
+            &format!("\"schema_version\": {STORE_SCHEMA_MAJOR}"),
+            "\"schema_version\": 99",
+        );
         std::fs::write(&path, major).unwrap();
         assert!(matches!(load(&path), Err(StoreError::Incompatible { .. })));
 
@@ -1121,7 +1165,11 @@ mod tests {
         assert!(matches!(load(&path), Err(StoreError::Incompatible { .. })));
 
         // Minimal minor-0 file loads with defaults and upgrades on save
-        std::fs::write(&path, format!("{{\"schema\":\"{STORE_SCHEMA}\",\"schema_version\":{STORE_SCHEMA_MAJOR}}}")).unwrap();
+        std::fs::write(
+            &path,
+            format!("{{\"schema\":\"{STORE_SCHEMA}\",\"schema_version\":{STORE_SCHEMA_MAJOR}}}"),
+        )
+        .unwrap();
         let z = load(&path).unwrap();
         assert_eq!(z.schema_minor, 0);
         z.save_merged(&path).unwrap();
@@ -1142,7 +1190,14 @@ mod tests {
         a.save_merged(&path).unwrap();
         let m = b.save_merged(&path).unwrap();
         assert_eq!(keys(&m.store), vec![(2, 200), (1, 100)]);
-        assert_eq!(m.renumbered, vec![Renumbered { from: 1, to: 2, finished_at: 200 }]);
+        assert_eq!(
+            m.renumbered,
+            vec![Renumbered {
+                from: 1,
+                to: 2,
+                finished_at: 200
+            }]
+        );
 
         // Deletion in instance 1 sticks across instance 2 save and stale merges
         let mut s1 = load(&path).unwrap();
@@ -1167,15 +1222,25 @@ mod tests {
         theirs.touch_model("/a.gguf", 30);
         theirs.draft = Some(draft(4, "theirs"));
         let mg = ours.merged_with(&theirs).store;
-        assert_eq!((mg.model_last_used("/a.gguf"), mg.model_last_used("/b.gguf")), (Some(30), Some(50)));
+        assert_eq!(
+            (mg.model_last_used("/a.gguf"), mg.model_last_used("/b.gguf")),
+            (Some(30), Some(50))
+        );
         assert_eq!(mg.draft.as_ref().unwrap().prompt, "theirs");
 
         ours.draft = Some(draft(4, "mine"));
         ours.clear_draft();
         assert!(ours.merged_with(&theirs).store.draft.is_none());
         theirs.draft = Some(draft(5, "newer"));
-        assert_eq!(ours.merged_with(&theirs).store.draft.unwrap().prompt, "newer");
-        assert!(AppStore::default().merged_with(&theirs).store.draft.is_some());
+        assert_eq!(
+            ours.merged_with(&theirs).store.draft.unwrap().prompt,
+            "newer"
+        );
+        assert!(AppStore::default()
+            .merged_with(&theirs)
+            .store
+            .draft
+            .is_some());
 
         // Merge respects retention bound
         let (mut m1, mut m2) = (AppStore::default(), AppStore::default());
@@ -1210,7 +1275,10 @@ mod tests {
         old.push_run(run(2, 250, false));
         write_as_old_build(&legacy, &old);
         let re = open(&path, &legacy).unwrap();
-        assert_eq!((re.imported, keys(&re.store)), (1, vec![(2, 300), (3, 250), (1, 100)]));
+        assert_eq!(
+            (re.imported, keys(&re.store)),
+            (1, vec![(2, 300), (3, 250), (1, 100)])
+        );
 
         // Deleting an imported run sticks; corrupting legacy does not hurt v2 store
         let mut s = re.store;
@@ -1218,7 +1286,9 @@ mod tests {
         s.save_merged(&path).unwrap();
         std::fs::write(&legacy, b"").unwrap();
         let survived = open(&path, &legacy).unwrap();
-        assert!(survived.legacy_error.is_some() && keys(&survived.store) == vec![(2, 300), (1, 100)]);
+        assert!(
+            survived.legacy_error.is_some() && keys(&survived.store) == vec![(2, 300), (1, 100)]
+        );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

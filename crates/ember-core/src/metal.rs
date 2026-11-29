@@ -27,13 +27,11 @@ pub fn is_available() -> bool {
 
 fn q8_weight_desc(w: &QuantizedWeight, bias_ptr: *const f32) -> Result<ffi::WeightDesc, String> {
     let data = w.data();
-    let (mmap_base, mmap_len, byte_offset) = w
-        .mmap_backing()
-        .unwrap_or((std::ptr::null(), 0, 0));
+    let (mmap_base, mmap_len, byte_offset) = w.mmap_backing().unwrap_or((std::ptr::null(), 0, 0));
     let out_features = u32::try_from(w.out_features())
         .map_err(|_| "weight out_features exceeds u32".to_string())?;
-    let in_features = u32::try_from(w.in_features())
-        .map_err(|_| "weight in_features exceeds u32".to_string())?;
+    let in_features =
+        u32::try_from(w.in_features()).map_err(|_| "weight in_features exceeds u32".to_string())?;
     Ok(ffi::WeightDesc {
         mmap_base,
         mmap_len,
@@ -50,9 +48,7 @@ fn q8_weight_desc(w: &QuantizedWeight, bias_ptr: *const f32) -> Result<ffi::Weig
 
 fn kquant_weight_desc(w: &KQuantWeight, bias_ptr: *const f32) -> Result<ffi::WeightDesc, String> {
     let data = w.data();
-    let (mmap_base, mmap_len, byte_offset) = w
-        .mmap_backing()
-        .unwrap_or((std::ptr::null(), 0, 0));
+    let (mmap_base, mmap_len, byte_offset) = w.mmap_backing().unwrap_or((std::ptr::null(), 0, 0));
     let out_features = u32::try_from(w.out_features())
         .map_err(|_| "K-quant out_features exceeds u32".to_string())?;
     let in_features = u32::try_from(w.in_features())
@@ -77,9 +73,7 @@ fn kquant_weight_desc(w: &KQuantWeight, bias_ptr: *const f32) -> Result<ffi::Wei
 
 fn half_weight_desc(w: &HalfWeight, bias_ptr: *const f32) -> Result<ffi::WeightDesc, String> {
     let bits = w.bits();
-    let (mmap_base, mmap_len, byte_offset) = w
-        .mmap_backing()
-        .unwrap_or((std::ptr::null(), 0, 0));
+    let (mmap_base, mmap_len, byte_offset) = w.mmap_backing().unwrap_or((std::ptr::null(), 0, 0));
     let out_features = u32::try_from(w.out_features())
         .map_err(|_| "half weight out_features exceeds u32".to_string())?;
     let in_features = u32::try_from(w.in_features())
@@ -121,9 +115,10 @@ fn embedding_desc(embed: &LlamaEmbedding<CpuBackend>) -> Result<ffi::WeightDesc,
         LlamaEmbedding::Q8_0(w) => q8_weight_desc(w, std::ptr::null()),
         LlamaEmbedding::KQuant(w) => kquant_weight_desc(w, std::ptr::null()),
         LlamaEmbedding::Half(w) => half_weight_desc(w, std::ptr::null()),
-        LlamaEmbedding::F32(_) => {
-            Err("Metal session requires Q8_0, Q4_K, Q6_K, F16, or BF16 token embeddings (got F32)".into())
-        }
+        LlamaEmbedding::F32(_) => Err(
+            "Metal session requires Q8_0, Q4_K, Q6_K, F16, or BF16 token embeddings (got F32)"
+                .into(),
+        ),
     }
 }
 
@@ -273,8 +268,8 @@ impl<'a> MetalLlamaSession<'a> {
                 self.vocab_size
             ));
         }
-        let start_u32 = u32::try_from(start_pos)
-            .map_err(|_| format!("start_pos ({start_pos}) exceeds u32"))?;
+        let start_u32 =
+            u32::try_from(start_pos).map_err(|_| format!("start_pos ({start_pos}) exceeds u32"))?;
         // SAFETY: `self.handle` is live and exclusively borrowed, and
         // `logits_out` matches `self.vocab_size`.
         unsafe { ffi::forward_last_logits(self.handle, token_ids, start_u32, logits_out) }
@@ -287,8 +282,8 @@ impl<'a> MetalLlamaSession<'a> {
         token_ids: &[u32],
         start_pos: usize,
     ) -> Result<(u32, f32), String> {
-        let start_u32 = u32::try_from(start_pos)
-            .map_err(|_| format!("start_pos ({start_pos}) exceeds u32"))?;
+        let start_u32 =
+            u32::try_from(start_pos).map_err(|_| format!("start_pos ({start_pos}) exceeds u32"))?;
         // SAFETY: `self.handle` is live and exclusively borrowed.
         unsafe { ffi::forward_greedy(self.handle, token_ids, start_u32) }
     }
@@ -304,17 +299,11 @@ impl<'a> MetalLlamaSession<'a> {
         tokens_out: &mut [u32],
         logits_out: &mut [f32],
     ) -> Result<(), String> {
-        let start_u32 = u32::try_from(start_pos)
-            .map_err(|_| format!("start_pos ({start_pos}) exceeds u32"))?;
+        let start_u32 =
+            u32::try_from(start_pos).map_err(|_| format!("start_pos ({start_pos}) exceeds u32"))?;
         // SAFETY: `self.handle` is live and exclusively borrowed.
         unsafe {
-            ffi::decode_greedy_steps(
-                self.handle,
-                first_token,
-                start_u32,
-                tokens_out,
-                logits_out,
-            )
+            ffi::decode_greedy_steps(self.handle, first_token, start_u32, tokens_out, logits_out)
         }
     }
 }
@@ -398,7 +387,12 @@ mod tests {
         QuantizedWeight::try_new(data, vec![out_features, in_features]).unwrap()
     }
 
-    fn make_half(out_features: usize, in_features: usize, dtype: HalfDtype, seed: usize) -> HalfWeight {
+    fn make_half(
+        out_features: usize,
+        in_features: usize,
+        dtype: HalfDtype,
+        seed: usize,
+    ) -> HalfWeight {
         let mut bits = Vec::with_capacity(out_features * in_features);
         for i in 0..(out_features * in_features) {
             let v = (((i * 31 + seed * 17) % 101) as f32 - 50.0) * 0.003;
@@ -419,7 +413,10 @@ mod tests {
         let mut nc = 0.0f64;
         let mut ng = 0.0f64;
         for (&a, &b) in cpu.iter().zip(gpu.iter()) {
-            assert!(b.is_finite(), "{label}: Metal produced non-finite logit {b}");
+            assert!(
+                b.is_finite(),
+                "{label}: Metal produced non-finite logit {b}"
+            );
             max_abs = max_abs.max((a - b).abs());
             max_mag = max_mag.max(a.abs());
             dot += f64::from(a) * f64::from(b);
@@ -507,14 +504,21 @@ mod tests {
 
         let mut session = MetalLlamaSession::try_new(&model, max_seq).unwrap();
         let mut gpu_pre = vec![0.0f32; vocab_size];
-        session.forward_last_logits_into(&prompt, 0, &mut gpu_pre).unwrap();
+        session
+            .forward_last_logits_into(&prompt, 0, &mut gpu_pre)
+            .unwrap();
         assert_logits_close(backend.data(&cpu_pre), &gpu_pre, "Q4_K+Q6_K prefill", 2e-2);
 
         let mut cur_tok = argmax_token(&gpu_pre) as u32;
         let mut gpu_single_tokens = Vec::new();
         for step in 0..4 {
             let cpu_dec = model
-                .forward_last_logits_with_cache(&backend, &[cur_tok], &mut cpu_cache, prompt.len() + step)
+                .forward_last_logits_with_cache(
+                    &backend,
+                    &[cur_tok],
+                    &mut cpu_cache,
+                    prompt.len() + step,
+                )
                 .unwrap();
             let mut gpu_dec = vec![0.0f32; vocab_size];
             session
@@ -543,8 +547,16 @@ mod tests {
         }
         let backend = CpuBackend;
         for order in [QkNormOrder::AfterRope, QkNormOrder::BeforeRope] {
-            let (n_layers, embed_dim, inter_dim, n_heads, n_kv_heads, head_dim, vocab_size, max_seq) =
-                (2, 256, 512, 2, 1, 128, 96, 32);
+            let (
+                n_layers,
+                embed_dim,
+                inter_dim,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                vocab_size,
+                max_seq,
+            ) = (2, 256, 512, 2, 1, 128, 96, 32);
             let (rope_cos, rope_sin) = compute_rope_freqs(max_seq, head_dim, 1_000_000.0, None);
             let blocks = (0..n_layers)
                 .map(|l| {
@@ -553,9 +565,18 @@ mod tests {
                     let kn: Vec<f32> = (0..head_dim).map(|d| 0.9 + (d % 5) as f32 * 0.06).collect();
                     let attn = LlamaAttention::new(
                         Linear::new_half(make_half(embed_dim, embed_dim, HalfDtype::F16, s), None),
-                        Linear::new_half(make_half(head_dim, embed_dim, HalfDtype::F16, s + 1), None),
-                        Linear::new_half(make_half(head_dim, embed_dim, HalfDtype::F16, s + 2), None),
-                        Linear::new_half(make_half(embed_dim, embed_dim, HalfDtype::F16, s + 3), None),
+                        Linear::new_half(
+                            make_half(head_dim, embed_dim, HalfDtype::F16, s + 1),
+                            None,
+                        ),
+                        Linear::new_half(
+                            make_half(head_dim, embed_dim, HalfDtype::F16, s + 2),
+                            None,
+                        ),
+                        Linear::new_half(
+                            make_half(embed_dim, embed_dim, HalfDtype::F16, s + 3),
+                            None,
+                        ),
                         rope_cos.clone(),
                         rope_sin.clone(),
                         n_heads,
@@ -568,9 +589,18 @@ mod tests {
                     )
                     .with_qk_norm_eps(1e-6);
                     let mlp = LlamaMlp::new(
-                        Linear::new_half(make_half(inter_dim, embed_dim, HalfDtype::Bf16, s + 4), None),
-                        Linear::new_half(make_half(inter_dim, embed_dim, HalfDtype::Bf16, s + 5), None),
-                        Linear::new_half(make_half(embed_dim, inter_dim, HalfDtype::Bf16, s + 6), None),
+                        Linear::new_half(
+                            make_half(inter_dim, embed_dim, HalfDtype::Bf16, s + 4),
+                            None,
+                        ),
+                        Linear::new_half(
+                            make_half(inter_dim, embed_dim, HalfDtype::Bf16, s + 5),
+                            None,
+                        ),
+                        Linear::new_half(
+                            make_half(embed_dim, inter_dim, HalfDtype::Bf16, s + 6),
+                            None,
+                        ),
                     );
                     LlamaBlock::new(
                         CpuTensor::from_data(vec![embed_dim], vec![1.0; embed_dim]),
@@ -609,7 +639,9 @@ mod tests {
                 .unwrap();
             let mut session = MetalLlamaSession::try_new(&model, max_seq).unwrap();
             let mut gpu_pre = vec![0.0f32; vocab_size];
-            session.forward_last_logits_into(&prompt, 0, &mut gpu_pre).unwrap();
+            session
+                .forward_last_logits_into(&prompt, 0, &mut gpu_pre)
+                .unwrap();
             assert_logits_close(backend.data(&cpu_pre), &gpu_pre, "Qwen3 prefill", 0.005);
 
             let cpu_dec = model
@@ -635,13 +667,28 @@ mod tests {
         let blocks = (0..n_layers)
             .map(|l| {
                 let s = l * 10 + 5;
-                let qb: Vec<f32> = (0..embed_dim).map(|i| ((i % 9) as f32 - 4.0) * 0.05).collect();
-                let kb: Vec<f32> = (0..head_dim).map(|i| ((i % 7) as f32 - 3.0) * 0.04).collect();
-                let vb: Vec<f32> = (0..head_dim).map(|i| ((i % 5) as f32 - 2.0) * 0.03).collect();
+                let qb: Vec<f32> = (0..embed_dim)
+                    .map(|i| ((i % 9) as f32 - 4.0) * 0.05)
+                    .collect();
+                let kb: Vec<f32> = (0..head_dim)
+                    .map(|i| ((i % 7) as f32 - 3.0) * 0.04)
+                    .collect();
+                let vb: Vec<f32> = (0..head_dim)
+                    .map(|i| ((i % 5) as f32 - 2.0) * 0.03)
+                    .collect();
                 let attn = LlamaAttention::new(
-                    Linear::new_q8_0(make_q8(embed_dim, embed_dim, s), Some(CpuTensor::from_data(vec![embed_dim], qb))),
-                    Linear::new_q8_0(make_q8(head_dim, embed_dim, s + 1), Some(CpuTensor::from_data(vec![head_dim], kb))),
-                    Linear::new_q8_0(make_q8(head_dim, embed_dim, s + 2), Some(CpuTensor::from_data(vec![head_dim], vb))),
+                    Linear::new_q8_0(
+                        make_q8(embed_dim, embed_dim, s),
+                        Some(CpuTensor::from_data(vec![embed_dim], qb)),
+                    ),
+                    Linear::new_q8_0(
+                        make_q8(head_dim, embed_dim, s + 1),
+                        Some(CpuTensor::from_data(vec![head_dim], kb)),
+                    ),
+                    Linear::new_q8_0(
+                        make_q8(head_dim, embed_dim, s + 2),
+                        Some(CpuTensor::from_data(vec![head_dim], vb)),
+                    ),
                     Linear::new_q8_0(make_q8(embed_dim, embed_dim, s + 3), None),
                     rope_cos.clone(),
                     rope_sin.clone(),
@@ -695,8 +742,15 @@ mod tests {
             .unwrap();
         let mut session = MetalLlamaSession::try_new(&model, max_seq).unwrap();
         let mut gpu_pre = vec![0.0f32; vocab_size];
-        session.forward_last_logits_into(&prompt, 0, &mut gpu_pre).unwrap();
-        assert_logits_close(backend.data(&cpu_pre), &gpu_pre, "Qwen2.5 bias prefill", 0.03);
+        session
+            .forward_last_logits_into(&prompt, 0, &mut gpu_pre)
+            .unwrap();
+        assert_logits_close(
+            backend.data(&cpu_pre),
+            &gpu_pre,
+            "Qwen2.5 bias prefill",
+            0.03,
+        );
 
         let cpu_dec = model
             .forward_last_logits_with_cache(&backend, &[4], &mut cpu_cache, prompt.len())
@@ -705,7 +759,12 @@ mod tests {
         session
             .forward_last_logits_into(&[4], prompt.len(), &mut gpu_dec)
             .unwrap();
-        assert_logits_close(backend.data(&cpu_dec), &gpu_dec, "Qwen2.5 bias decode", 0.03);
+        assert_logits_close(
+            backend.data(&cpu_dec),
+            &gpu_dec,
+            "Qwen2.5 bias decode",
+            0.03,
+        );
     }
 
     #[test]
@@ -804,12 +863,16 @@ mod tests {
         eprintln!("Metal Q4_K_M 1B bench on: {}", session.device_name());
 
         for (p_len, n_dec) in [(128usize, 128usize), (512usize, 32usize)] {
-            let prompt: Vec<u32> = (0..p_len).map(|i| ((i * 13 + 1) % vocab_size) as u32).collect();
+            let prompt: Vec<u32> = (0..p_len)
+                .map(|i| ((i * 13 + 1) % vocab_size) as u32)
+                .collect();
             // Warmup
             let (mut tok, _) = session.forward_greedy(&prompt, 0).unwrap();
             let mut toks = [0u32; 16];
             let mut lgs = [0.0f32; 16];
-            session.decode_greedy_steps(tok, p_len, &mut toks[..8], &mut lgs[..8]).unwrap();
+            session
+                .decode_greedy_steps(tok, p_len, &mut toks[..8], &mut lgs[..8])
+                .unwrap();
 
             let mut pre_samples = Vec::new();
             let mut dec_samples = Vec::new();
@@ -824,7 +887,12 @@ mod tests {
                 while done < n_dec {
                     let chunk = (n_dec - done).min(16);
                     session
-                        .decode_greedy_steps(tok, p_len + done, &mut toks[..chunk], &mut lgs[..chunk])
+                        .decode_greedy_steps(
+                            tok,
+                            p_len + done,
+                            &mut toks[..chunk],
+                            &mut lgs[..chunk],
+                        )
                         .unwrap();
                     tok = toks[chunk - 1];
                     done += chunk;

@@ -4,7 +4,6 @@
 //! because CI workflows invoke them by `--test <name>`.
 
 #[path = "../common/gguf.rs"]
-#[allow(dead_code)]
 mod gguf;
 
 mod agent_runtime;

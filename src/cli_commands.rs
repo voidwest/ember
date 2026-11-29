@@ -1880,7 +1880,7 @@ fn bench_decode_llama_metal(
     let mut logits = vec![0.0f32; model_vocab_size];
 
     let run_once = |session: &mut ember::metal::MetalLlamaSession<'_>,
-                        logits: &mut [f32]|
+                    logits: &mut [f32]|
      -> anyhow::Result<(u64, u64, u64)> {
         let prefill_start = Instant::now();
         if command.metal_greedy {

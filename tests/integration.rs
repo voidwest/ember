@@ -60,12 +60,17 @@ fn backend_row_and_attention_ops() {
         vec![0.1, 0.2, 0.3, 1.0, 1.0, 1.0, 0.4, 0.5, 0.6, 2.0, 2.0, 2.0],
     );
     let mut dst = CpuTensor::zeroes(&[2, 3]);
-    backend.assign_row_from_table(&mut dst, 0, &table, 2).unwrap();
+    backend
+        .assign_row_from_table(&mut dst, 0, &table, 2)
+        .unwrap();
     backend
         .assign_row_sum_from_tables(&mut dst, 1, &table, 1, &pos, 3)
         .unwrap();
     assert_eq!(dst.data(), &[4.0, 5.0, 6.0, 12.0, 22.0, 32.0]);
-    assert_eq!(backend.row_as_2d(&table, 1).unwrap().data(), &[10.0, 20.0, 30.0]);
+    assert_eq!(
+        backend.row_as_2d(&table, 1).unwrap().data(),
+        &[10.0, 20.0, 30.0]
+    );
 
     // Causal & cached causal attention
     let q = CpuTensor::from_data(vec![2, 2], vec![1.0, 0.0, 0.0, 1.0]);
@@ -212,7 +217,7 @@ fn build_single_tensor_gguf(
 #[test]
 fn gguf_loader_formats_and_mmap_contract() {
     // Bad magic fails
-    assert!(load_gguf_from_reader(&mut Cursor::new(&vec![0u8; 16])).is_err());
+    assert!(load_gguf_from_reader(&mut Cursor::new(&[0u8; 16])).is_err());
 
     // F32 reader load
     let f32_bytes: Vec<u8> = (0..8).flat_map(|_| 1.0f32.to_le_bytes()).collect();
@@ -247,7 +252,10 @@ fn gguf_loader_formats_and_mmap_contract() {
     let LoadedTensor::Q8_0(qw) = reader_q8.tensors.get("test.weight").unwrap() else {
         panic!("expected Q8_0");
     };
-    assert_eq!((qw.out_features(), qw.in_features(), qw.is_mapped()), (2, 32, false));
+    assert_eq!(
+        (qw.out_features(), qw.in_features(), qw.is_mapped()),
+        (2, 32, false)
+    );
 
     let path = std::env::temp_dir().join(format!("ember-mmap-test-{}.gguf", std::process::id()));
     std::fs::write(&path, &gguf_q8).unwrap();
@@ -257,7 +265,7 @@ fn gguf_loader_formats_and_mmap_contract() {
     };
     assert!(mqw.is_mapped() && mqw.byte_len() == q8_bytes.len());
 
-    let trunc = build_single_tensor_gguf("q8", 8, &[32, 2], &vec![0u8; 2 * Q8_0_TYPE_SIZE - 1]);
+    let trunc = build_single_tensor_gguf("q8", 8, &[32, 2], &[0u8; 2 * Q8_0_TYPE_SIZE - 1]);
     std::fs::write(&path, trunc).unwrap();
     assert!(load_gguf(&path).is_err());
     let _ = std::fs::remove_file(&path);
@@ -269,7 +277,9 @@ fn q8_0_backend_ops_and_validation() {
 
     let backend = CpuBackend;
     let w1 = QuantizedWeight::try_new(vec![0u8; 34], vec![1, 32]).unwrap();
-    assert!(backend.matmul_q8_0(&CpuTensor::zeroes(&[1, 16]), &w1).is_err());
+    assert!(backend
+        .matmul_q8_0(&CpuTensor::zeroes(&[1, 16]), &w1)
+        .is_err());
 
     // Grouped pair & triple match separate projections
     let make_w = |out_f: usize, q: i8| {
@@ -280,7 +290,10 @@ fn q8_0_backend_ops_and_validation() {
         }
         QuantizedWeight::try_new(raw, vec![out_f, 32]).unwrap()
     };
-    let input = CpuTensor::from_data(vec![5, 32], (0..160).map(|i| i as f32 * 0.01 - 0.8).collect());
+    let input = CpuTensor::from_data(
+        vec![5, 32],
+        (0..160).map(|i| i as f32 * 0.01 - 0.8).collect(),
+    );
     let (a, b, c) = (make_w(3, 2), make_w(5, -3), make_w(7, 4));
     let (ea, eb, ec) = (
         backend.matmul_q8_0(&input, &a).unwrap(),
@@ -290,7 +303,10 @@ fn q8_0_backend_ops_and_validation() {
     let (pa, pb) = backend.matmul_q8_0_pair(&input, &a, &b).unwrap();
     let (ta, tb, tc) = backend.matmul_q8_0_triple(&input, &a, &b, &c).unwrap();
     assert_eq!((pa.data(), pb.data()), (ea.data(), eb.data()));
-    assert_eq!((ta.data(), tb.data(), tc.data()), (ea.data(), eb.data(), ec.data()));
+    assert_eq!(
+        (ta.data(), tb.data(), tc.data()),
+        (ea.data(), eb.data(), ec.data())
+    );
 
     // Selected-row dequantization
     let mut raw = Vec::new();
@@ -300,7 +316,9 @@ fn q8_0_backend_ops_and_validation() {
     }
     let table = QuantizedWeight::try_new(raw, vec![2, 32]).unwrap();
     let mut dst = CpuTensor::zeroes(&[1, 32]);
-    backend.assign_row_from_q8_0(&mut dst, 0, &table, 1).unwrap();
+    backend
+        .assign_row_from_q8_0(&mut dst, 0, &table, 1)
+        .unwrap();
     for (i, &val) in dst.data().iter().enumerate() {
         assert_eq!(val, i as f32 * 2.0);
     }

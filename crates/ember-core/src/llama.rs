@@ -86,7 +86,7 @@ mod config;
 mod fast_decode;
 mod load;
 pub(crate) use attention::LlamaAttentionScratch;
-#[cfg(test)]
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
 use attention::{apply_rope_and_qk_norm, RopeQkNormSpec};
 pub use attention::{LlamaAttention, DEFAULT_QK_NORM_EPS};
 pub(crate) use block::LlamaLayerScratch;

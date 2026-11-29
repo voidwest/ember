@@ -36,6 +36,8 @@ static GLOBAL_ALLOCATOR: alloc_counter::CountingAllocator = alloc_counter::Count
 // target and existing integrations, but are implementation details rather than
 // supported API. `doc(hidden)` preserves current paths without advertising
 // them in generated documentation; see docs/api-stability.md.
+#[cfg(all(target_os = "macos", feature = "metal"))]
+pub use ember_core::metal;
 #[doc(hidden)]
 pub use ember_core::{
     alloc_counter, atomic_file, bounded_read, build_info, decode_profile, k_matmul, k_quant_matmul,
@@ -45,8 +47,6 @@ pub use ember_core::{
     backend, cancel, gemma4, half_weight, kv_cache, llama, loader, model, packed_cache, plan,
     quant, quant_k, runtime_schedule, sampler, support, tensor, tokenizer, trace,
 };
-#[cfg(all(target_os = "macos", feature = "metal"))]
-pub use ember_core::metal;
 
 pub mod agent;
 #[doc(hidden)]

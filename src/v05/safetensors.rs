@@ -361,28 +361,64 @@ mod tests {
 
     #[test]
     fn round_trip_f16_and_determinism() {
-        let a: Vec<u8> = [1.0f32, 2.0, 3.0, 4.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let a: Vec<u8> = [1.0f32, 2.0, 3.0, 4.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
         let b = f32_to_f16_bytes(&[0.5, -2.0, 3.25]);
         let tensors = vec![
-            TensorData { name: "a", dtype: TensorDType::F32, shape: &[2, 2], bytes: &a },
-            TensorData { name: "b", dtype: TensorDType::F16, shape: &[3], bytes: &b },
+            TensorData {
+                name: "a",
+                dtype: TensorDType::F32,
+                shape: &[2, 2],
+                bytes: &a,
+            },
+            TensorData {
+                name: "b",
+                dtype: TensorDType::F16,
+                shape: &[3],
+                bytes: &b,
+            },
         ];
         let rev = vec![
-            TensorData { name: "b", dtype: TensorDType::F16, shape: &[3], bytes: &b },
-            TensorData { name: "a", dtype: TensorDType::F32, shape: &[2, 2], bytes: &a },
+            TensorData {
+                name: "b",
+                dtype: TensorDType::F16,
+                shape: &[3],
+                bytes: &b,
+            },
+            TensorData {
+                name: "a",
+                dtype: TensorDType::F32,
+                shape: &[2, 2],
+                bytes: &a,
+            },
         ];
         let bytes = serialize(&tensors).unwrap();
         assert_eq!(bytes, serialize(&rev).unwrap());
         assert_eq!(bytes.len() % 8, 0);
 
         let views = deserialize(&bytes).unwrap();
-        assert_eq!(tensor_f32(&bytes, &views[0].1).unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
-        for (got, exp) in tensor_f32(&bytes, &views[1].1).unwrap().into_iter().zip([0.5, -2.0, 3.25]) {
+        assert_eq!(
+            tensor_f32(&bytes, &views[0].1).unwrap(),
+            vec![1.0, 2.0, 3.0, 4.0]
+        );
+        for (got, exp) in tensor_f32(&bytes, &views[1].1)
+            .unwrap()
+            .into_iter()
+            .zip([0.5, -2.0, 3.25])
+        {
             assert!((got - exp).abs() < 1e-3);
         }
 
         // Size mismatch & corrupted/truncated buffers fail
-        assert!(serialize(&[TensorData { name: "x", dtype: TensorDType::F32, shape: &[3], bytes: &[0; 4] }]).is_err());
+        assert!(serialize(&[TensorData {
+            name: "x",
+            dtype: TensorDType::F32,
+            shape: &[3],
+            bytes: &[0; 4]
+        }])
+        .is_err());
         assert!(deserialize(&bytes[..bytes.len() - 5]).is_err());
         let mut bad = u64::MAX.to_le_bytes().to_vec();
         bad.extend_from_slice(&bytes);
@@ -393,15 +429,27 @@ mod tests {
     fn header_padding_unpadded_and_legacy_compat() {
         for name_len in 1..20usize {
             let name = format!("t{:0width$}", name_len, width = 3);
-            let bytes = serialize(&[TensorData { name: &name, dtype: TensorDType::F32, shape: &[2], bytes: &[0; 8] }]).unwrap();
+            let bytes = serialize(&[TensorData {
+                name: &name,
+                dtype: TensorDType::F32,
+                shape: &[2],
+                bytes: &[0; 8],
+            }])
+            .unwrap();
             let hlen = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
             assert_eq!((8 + hlen) % 8, 0);
-            assert_eq!(tensor_f32(&bytes, &deserialize(&bytes).unwrap()[0].1).unwrap(), vec![0.0; 2]);
+            assert_eq!(
+                tensor_f32(&bytes, &deserialize(&bytes).unwrap()[0].1).unwrap(),
+                vec![0.0; 2]
+            );
         }
 
         // Unpadded spec file reads data immediately after header
         let hdr = br#"{"x":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}"#;
-        let data: Vec<u8> = [1.5f32, -2.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let data: Vec<u8> = [1.5f32, -2.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
         let unpadded = unpadded_spec_file(hdr, &data);
         let views = deserialize(&unpadded).unwrap();
         assert_eq!(views[0].1.data_offsets.0, 8 + hdr.len());
@@ -423,7 +471,10 @@ mod tests {
         assert!(deserialize(&bytes).is_err());
         for filler in [b' ', 0u8] {
             bytes[8 + lhdr.len()..data_start].fill(filler);
-            assert_eq!(tensor_f32(&bytes, &deserialize(&bytes).unwrap()[0].1).unwrap(), vec![1.5]);
+            assert_eq!(
+                tensor_f32(&bytes, &deserialize(&bytes).unwrap()[0].1).unwrap(),
+                vec![1.5]
+            );
         }
         bytes.extend_from_slice(&[0, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB]);
         assert!(deserialize(&bytes).is_err());
@@ -434,10 +485,21 @@ mod tests {
         let hdr = br#"{"__metadata__":{"format":"pt"},"empty":{"dtype":"F32","shape":[0,4],"data_offsets":[0,0]},"x":{"dtype":"F16","shape":[1],"data_offsets":[0,2]}}"#;
         let bytes = unpadded_spec_file(hdr, &half::f16::from_f32(0.5).to_le_bytes());
         let views = deserialize(&bytes).unwrap();
-        assert_eq!(views.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["empty", "x"]);
+        assert_eq!(
+            views.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+            ["empty", "x"]
+        );
         assert!(tensor_f32(&bytes, &views[0].1).unwrap().is_empty());
         assert_eq!(tensor_f32(&bytes, &views[1].1).unwrap(), vec![0.5]);
-        assert!(deserialize(&unpadded_spec_file(br#"{"__metadata__":{"format":1}}"#, &[])).is_err());
-        assert!(deserialize(&unpadded_spec_file(br#"{"x":{"dtype":"F32","shape":[0],"data_offsets":[4,0]}}"#, &[0; 4])).is_err());
+        assert!(deserialize(&unpadded_spec_file(
+            br#"{"__metadata__":{"format":1}}"#,
+            &[]
+        ))
+        .is_err());
+        assert!(deserialize(&unpadded_spec_file(
+            br#"{"x":{"dtype":"F32","shape":[0],"data_offsets":[4,0]}}"#,
+            &[0; 4]
+        ))
+        .is_err());
     }
 }

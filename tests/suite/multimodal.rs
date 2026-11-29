@@ -94,7 +94,11 @@ fn image_resize_and_preprocess() {
     assert_eq!(tiled.tiles.shape(), &[13, 3, 128, 128]);
     assert_eq!(tiled.tile_grid, (3, 4));
     assert!(tiled.has_global_tile);
-    assert!(tiled.tiles.data().iter().all(|&x| (-1.001..=1.001).contains(&x)));
+    assert!(tiled
+        .tiles
+        .data()
+        .iter()
+        .all(|&x| (-1.001..=1.001).contains(&x)));
     assert!(tiled.mask.data().iter().all(|&m| m == 1.0));
 
     let single = preprocess(
@@ -125,17 +129,27 @@ fn image_resize_and_preprocess() {
 }
 
 #[test]
-#[allow(clippy::needless_range_loop)]
+#[allow(
+    clippy::needless_range_loop,
+    reason = "brute-force reference mirrors the math verbatim"
+)]
 fn vision_attention_and_pixel_shuffle() {
     let (seq, embed, n_heads) = (5, 4, 2);
-    let q = CpuTensor::from_data(vec![seq, embed], (0..seq * embed).map(|i| i as f32 * 0.1).collect());
+    let q = CpuTensor::from_data(
+        vec![seq, embed],
+        (0..seq * embed).map(|i| i as f32 * 0.1).collect(),
+    );
     let k = CpuTensor::from_data(
         vec![seq, embed],
-        (0..seq * embed).map(|i| ((i * 7) % 11) as f32 * 0.05).collect(),
+        (0..seq * embed)
+            .map(|i| ((i * 7) % 11) as f32 * 0.05)
+            .collect(),
     );
     let v = CpuTensor::from_data(
         vec![seq, embed],
-        (0..seq * embed).map(|i| ((i * 3) % 13) as f32 * 0.1).collect(),
+        (0..seq * embed)
+            .map(|i| ((i * 3) % 13) as f32 * 0.1)
+            .collect(),
     );
     let got = bidirectional_attention(&q, &k, &v, n_heads).unwrap();
     let head_dim = embed / n_heads;
@@ -146,7 +160,10 @@ fn vision_attention_and_pixel_shuffle() {
             let scores: Vec<f32> = (0..seq)
                 .map(|j| {
                     (0..head_dim)
-                        .map(|d| q.data()[i * embed + h * head_dim + d] * k.data()[j * embed + h * head_dim + d])
+                        .map(|d| {
+                            q.data()[i * embed + h * head_dim + d]
+                                * k.data()[j * embed + h * head_dim + d]
+                        })
                         .sum::<f32>()
                         * scale
                 })
@@ -157,7 +174,8 @@ fn vision_attention_and_pixel_shuffle() {
             for j in 0..seq {
                 let w = exps[j] / sum;
                 for d in 0..head_dim {
-                    expected[i * embed + h * head_dim + d] += w * v.data()[j * embed + h * head_dim + d];
+                    expected[i * embed + h * head_dim + d] +=
+                        w * v.data()[j * embed + h * head_dim + d];
                 }
             }
         }
@@ -168,7 +186,10 @@ fn vision_attention_and_pixel_shuffle() {
 
     // PixelShuffleConnector matches HF permutation + projection
     let (s, num_patches, pe) = (2usize, 16usize, 2usize);
-    let x = CpuTensor::from_data(vec![num_patches, pe], (0..num_patches * pe).map(|i| i as f32).collect());
+    let x = CpuTensor::from_data(
+        vec![num_patches, pe],
+        (0..num_patches * pe).map(|i| i as f32).collect(),
+    );
     let w = CpuTensor::from_data(
         vec![pe * s * s, 8],
         (0..pe * s * s * 8).map(|i| (i % 7) as f32 * 0.1).collect(),
@@ -191,7 +212,9 @@ fn vision_attention_and_pixel_shuffle() {
     }
     for r in 0..4 {
         for c in 0..8 {
-            let exp: f32 = (0..pe * s * s).map(|k| shuffled[r * pe * s * s + k] * w.data()[k * 8 + c]).sum();
+            let exp: f32 = (0..pe * s * s)
+                .map(|k| shuffled[r * pe * s * s + k] * w.data()[k * 8 + c])
+                .sum();
             assert!((out.data()[r * 8 + c] - exp).abs() < 1e-4);
         }
     }
@@ -201,7 +224,9 @@ fn lcg_values(n: usize, seed: u64) -> Vec<f32> {
     let mut state = seed;
     (0..n)
         .map(|_| {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((state >> 33) as f32 / u32::MAX as f32) * 2.0 - 1.0
         })
         .collect()
@@ -210,7 +235,10 @@ fn lcg_values(n: usize, seed: u64) -> Vec<f32> {
 #[test]
 fn fast_softmax_matches_reference_and_masked_rows() {
     for (rows, cols, seed) in [(37usize, 257usize, 1u64), (64, 256, 2)] {
-        let data: Vec<f32> = lcg_values(rows * cols, seed).iter().map(|v| v * 12.0).collect();
+        let data: Vec<f32> = lcg_values(rows * cols, seed)
+            .iter()
+            .map(|v| v * 12.0)
+            .collect();
         let reference = CpuTensor::from_data(vec![rows, cols], data.clone()).softmax();
         let mut got = CpuTensor::from_data(vec![rows, cols], data);
         ember::multimodal::vision::softmax_in_place_fast(&mut got);
@@ -229,7 +257,10 @@ fn fast_softmax_matches_reference_and_masked_rows() {
 
     // Masked rows: half-masked lanes vanish; fully-masked row is uniform
     let cols = 64usize;
-    let mut scores: Vec<f32> = lcg_values(4 * cols, 11).into_iter().map(|v| v * 8.0).collect();
+    let mut scores: Vec<f32> = lcg_values(4 * cols, 11)
+        .into_iter()
+        .map(|v| v * 8.0)
+        .collect();
     for j in (0..cols / 2).step_by(2) {
         scores[cols + j] += f32::MIN;
     }
@@ -320,7 +351,12 @@ fn smolvlm_template_and_assembler() {
         asm.render_chat_template("Hello", false),
         "<|im_start|>User: Hello<end_of_utterance>\nAssistant:"
     );
-    assert_eq!(asm.expand_image_placeholder((2, 3)).matches("<image>").count(), 2 * 3 * 64 + 64);
+    assert_eq!(
+        asm.expand_image_placeholder((2, 3))
+            .matches("<image>")
+            .count(),
+        2 * 3 * 64 + 64
+    );
 
     // Non-image media rejected
     assert!(SmolVlm::split_parts(&[
@@ -386,7 +422,9 @@ fn smolvlm_template_and_assembler() {
         .collect();
     assert_eq!(img_pos.len(), 3);
     for (k, &pos) in img_pos.iter().enumerate() {
-        assert!((assembled.embeddings.data()[pos * embed_dim] - [100.0, 200.0, 300.0][k]).abs() < 1e-5);
+        assert!(
+            (assembled.embeddings.data()[pos * embed_dim] - [100.0, 200.0, 300.0][k]).abs() < 1e-5
+        );
     }
 
     // Multiple images bind in order; placeholder/image count mismatches fail
@@ -459,8 +497,17 @@ fn request_substrate_and_feature_cache() {
     // ImageInput bytes & pixels decode
     let img = rgb_image(8, 6);
     let bytes = png_bytes(&img);
-    assert_eq!(ImageInput::Bytes(bytes).decode().unwrap().shape(), &[3, 6, 8]);
-    assert_eq!(ImageInput::Pixels { rgb: img.clone() }.decode().unwrap().data(), img.data());
+    assert_eq!(
+        ImageInput::Bytes(bytes).decode().unwrap().shape(),
+        &[3, 6, 8]
+    );
+    assert_eq!(
+        ImageInput::Pixels { rgb: img.clone() }
+            .decode()
+            .unwrap()
+            .data(),
+        img.data()
+    );
     assert!(ImageInput::Bytes(vec![0; 10]).decode().is_err());
 
     // MediaId & PreprocessFingerprint sensitivity
@@ -488,11 +535,17 @@ fn request_substrate_and_feature_cache() {
     let mut cache = MediaFeatureCache::new(1024);
     let t = CpuTensor::from_data(vec![2, 2], vec![1.0, 2.0, 3.0, 4.0]);
     cache.insert(key(1, fp_a.value(), 7), t.clone());
-    assert_eq!(cache.lookup(&key(1, fp_a.value(), 7)).unwrap().data(), t.data());
+    assert_eq!(
+        cache.lookup(&key(1, fp_a.value(), 7)).unwrap().data(),
+        t.data()
+    );
     assert!(cache.lookup(&key(1, fp_b.value(), 7)).is_none());
     assert!(cache.lookup(&key(1, fp_a.value(), 8)).is_none());
     for i in 0..64u32 {
-        cache.insert(key(i, fp_a.value(), 7), CpuTensor::from_data(vec![4, 4], vec![i as f32; 16]));
+        cache.insert(
+            key(i, fp_a.value(), 7),
+            CpuTensor::from_data(vec![4, 4], vec![i as f32; 16]),
+        );
     }
     assert!(cache.used_bytes() <= 1024);
 }
@@ -510,9 +563,17 @@ fn frame_sampling_and_hostile_inputs() {
         source_duration_s: Some(n as f64 / 8.0),
     };
     let vid = fake_video(100);
-    let s = FrameSampling::Uniform { max_frames: 8 }.sample(&vid).unwrap();
+    let s = FrameSampling::Uniform { max_frames: 8 }
+        .sample(&vid)
+        .unwrap();
     assert_eq!(s.source_indices, vec![0, 12, 25, 37, 50, 62, 75, 87]);
-    assert_eq!(FrameSampling::Uniform { max_frames: 200 }.sample(&vid).unwrap().n_frames(), 100);
+    assert_eq!(
+        FrameSampling::Uniform { max_frames: 200 }
+            .sample(&vid)
+            .unwrap()
+            .n_frames(),
+        100
+    );
 
     // Hostile/empty/non-finite fail closed and huge finite rate terminates fast
     let empty = VideoFrames {
@@ -521,13 +582,22 @@ fn frame_sampling_and_hostile_inputs() {
         source_fps: None,
         source_duration_s: None,
     };
-    assert!(FrameSampling::Uniform { max_frames: 4 }.sample(&empty).is_err());
+    assert!(FrameSampling::Uniform { max_frames: 4 }
+        .sample(&empty)
+        .is_err());
     for fps in [0.0, f64::INFINITY, f64::NAN] {
-        assert!(FrameSampling::FixedFps { fps, max_frames: 4 }.sample(&fake_video(10)).is_err());
+        assert!(FrameSampling::FixedFps { fps, max_frames: 4 }
+            .sample(&fake_video(10))
+            .is_err());
     }
     let mut bad_ts = fake_video(3);
     bad_ts.timestamps_ms[2] = f64::INFINITY;
-    assert!(FrameSampling::FixedFps { fps: 1.0, max_frames: 4 }.sample(&bad_ts).is_err());
+    assert!(FrameSampling::FixedFps {
+        fps: 1.0,
+        max_frames: 4
+    }
+    .sample(&bad_ts)
+    .is_err());
 
     let mut distant = fake_video(3);
     distant.timestamps_ms = vec![0.0, 5.0e9, 9.0e9];
@@ -546,14 +616,29 @@ fn batch_encode_and_geometry_guards() {
     use ember::multimodal::request::SegmentId;
 
     let backend = CpuBackend;
-    let mk = |v: f32, h: usize, w: usize| CpuTensor::from_data(vec![1, 3, h, w], vec![v; 3 * h * w]);
+    let mk =
+        |v: f32, h: usize, w: usize| CpuTensor::from_data(vec![1, 3, h, w], vec![v; 3 * h * w]);
     let inputs = vec![
-        BatchedImageInput { owner: SegmentId::new(7, 0), tiles: mk(1.0, 32, 32) },
-        BatchedImageInput { owner: SegmentId::new(7, 1), tiles: mk(2.0, 16, 16) },
-        BatchedImageInput { owner: SegmentId::new(9, 0), tiles: mk(3.0, 32, 32) },
+        BatchedImageInput {
+            owner: SegmentId::new(7, 0),
+            tiles: mk(1.0, 32, 32),
+        },
+        BatchedImageInput {
+            owner: SegmentId::new(7, 1),
+            tiles: mk(2.0, 16, 16),
+        },
+        BatchedImageInput {
+            owner: SegmentId::new(9, 0),
+            tiles: mk(3.0, 32, 32),
+        },
     ];
     let (outputs, traces, all) = batch_encode_images(&backend, &inputs, 8, 2, |_be, batch| {
-        let (n, c, h, w) = (batch.shape()[0], batch.shape()[1], batch.shape()[2], batch.shape()[3]);
+        let (n, c, h, w) = (
+            batch.shape()[0],
+            batch.shape()[1],
+            batch.shape()[2],
+            batch.shape()[3],
+        );
         let tpt = ((h / 8) * (w / 8)) / 4;
         let mut data = Vec::with_capacity(n * tpt * 3);
         for t in 0..n {
@@ -565,18 +650,40 @@ fn batch_encode_and_geometry_guards() {
     })
     .unwrap();
     assert_eq!(traces.len(), 2);
-    assert_eq!((outputs[0].features.shape(), outputs[1].features.shape()), (&[4, 3][..], &[1, 3][..]));
-    assert_eq!((outputs[0].features.data()[0], outputs[2].features.data()[0]), (1.0, 3.0));
+    assert_eq!(
+        (outputs[0].features.shape(), outputs[1].features.shape()),
+        (&[4, 3][..], &[1, 3][..])
+    );
+    assert_eq!(
+        (outputs[0].features.data()[0], outputs[2].features.data()[0]),
+        (1.0, 3.0)
+    );
     assert_eq!(all.shape()[0], 9);
 
     // Geometry drift & zero patch/scale fail closed
-    assert!(batch_encode_images(&backend, &inputs[..1], 8, 2, |_, batch| {
-        Ok((CpuTensor::from_data(vec![batch.shape()[0], 3], vec![0.0; batch.shape()[0] * 3]), ()))
-    })
+    assert!(
+        batch_encode_images(&backend, &inputs[..1], 8, 2, |_, batch| {
+            Ok((
+                CpuTensor::from_data(vec![batch.shape()[0], 3], vec![0.0; batch.shape()[0] * 3]),
+                (),
+            ))
+        })
+        .is_err()
+    );
+    let one = [BatchedImageInput {
+        owner: SegmentId::new(0, 0),
+        tiles: mk(0.0, 64, 64),
+    }];
+    assert!(batch_encode_images(&backend, &one, 16, 0, |_, _| Ok((
+        CpuTensor::zeroes(&[16, 1]),
+        ()
+    )))
     .is_err());
-    let one = [BatchedImageInput { owner: SegmentId::new(0, 0), tiles: mk(0.0, 64, 64) }];
-    assert!(batch_encode_images(&backend, &one, 16, 0, |_, _| Ok((CpuTensor::zeroes(&[16, 1]), ()))).is_err());
-    assert!(batch_encode_images(&backend, &one, 0, 1, |_, _| Ok((CpuTensor::zeroes(&[1, 1]), ()))).is_err());
+    assert!(batch_encode_images(&backend, &one, 0, 1, |_, _| Ok((
+        CpuTensor::zeroes(&[1, 1]),
+        ()
+    )))
+    .is_err());
 }
 
 fn wav_with_fmt(fmt: &[u8], data: &[u8]) -> Vec<u8> {
@@ -619,7 +726,9 @@ fn extensible_fmt(sub: u16, bits: u16, rate: u32) -> Vec<u8> {
 
 #[test]
 fn wav_decode_and_audio_admission_limits() {
-    use ember::multimodal::audio::{decode_wav_bytes, resample, to_mono_16k, AudioInput, ValidatedAudioInput};
+    use ember::multimodal::audio::{
+        decode_wav_bytes, resample, to_mono_16k, AudioInput, ValidatedAudioInput,
+    };
 
     // Unsupported format tags & zero sample rate
     for tag in [2u16, 6, 7, 0x11] {
@@ -630,21 +739,30 @@ fn wav_decode_and_audio_admission_limits() {
 
     // WAVE_FORMAT_EXTENSIBLE PCM/float + unknown GUID rejection
     assert_eq!(
-        decode_wav_bytes(&wav_with_fmt(&extensible_fmt(1, 16, 16_000), &16_384i16.to_le_bytes()))
-            .unwrap()
-            .samples,
+        decode_wav_bytes(&wav_with_fmt(
+            &extensible_fmt(1, 16, 16_000),
+            &16_384i16.to_le_bytes()
+        ))
+        .unwrap()
+        .samples,
         vec![0.5]
     );
     assert_eq!(
-        decode_wav_bytes(&wav_with_fmt(&extensible_fmt(1, 32, 16_000), &(1i32 << 30).to_le_bytes()))
-            .unwrap()
-            .samples,
+        decode_wav_bytes(&wav_with_fmt(
+            &extensible_fmt(1, 32, 16_000),
+            &(1i32 << 30).to_le_bytes()
+        ))
+        .unwrap()
+        .samples,
         vec![0.5]
     );
     assert_eq!(
-        decode_wav_bytes(&wav_with_fmt(&extensible_fmt(3, 32, 16_000), &0.25f32.to_le_bytes()))
-            .unwrap()
-            .samples,
+        decode_wav_bytes(&wav_with_fmt(
+            &extensible_fmt(3, 32, 16_000),
+            &0.25f32.to_le_bytes()
+        ))
+        .unwrap()
+        .samples,
         vec![0.25]
     );
     let mut bad_guid = extensible_fmt(1, 16, 16_000);
@@ -655,7 +773,9 @@ fn wav_decode_and_audio_admission_limits() {
     let mut fmt18 = fmt_base(1, 16, 1, 16_000);
     fmt18.extend_from_slice(&0u16.to_le_bytes());
     assert_eq!(
-        decode_wav_bytes(&wav_with_fmt(&fmt18, &16_384i16.to_le_bytes())).unwrap().samples,
+        decode_wav_bytes(&wav_with_fmt(&fmt18, &16_384i16.to_le_bytes()))
+            .unwrap()
+            .samples,
         vec![0.5]
     );
     assert!(decode_wav_bytes(&wav_with_fmt(&fmt_base(1, 16, 1, 16_000)[..14], &[0, 0])).is_err());
@@ -663,7 +783,11 @@ fn wav_decode_and_audio_admission_limits() {
     // Resampling zero-rate, amplification cap, and low-rate duration bomb
     assert!(resample(&[0.0; 16], 0, 16_000).is_err());
     assert!(resample(&vec![0.0; 1_000_000], 1, 16_000).is_err());
-    assert!(to_mono_16k(&AudioInput::Samples { data: vec![0.0; 16], sample_rate: 0 }).is_err());
+    assert!(to_mono_16k(&AudioInput::Samples {
+        data: vec![0.0; 16],
+        sample_rate: 0
+    })
+    .is_err());
 
     let low_rate_bomb = wav_with_fmt(&fmt_base(1, 16, 1, 1), &[0u8; 22_000]);
     assert!(to_mono_16k(&AudioInput::Bytes(low_rate_bomb.clone())).is_err());
@@ -686,10 +810,19 @@ fn image_decode_and_validation_guards() {
     let flat = CpuTensor::from_data(vec![12], vec![0.0; 12]);
     assert!(preprocess(&flat, &cfg).is_err());
     assert!(resize(&flat, 2, 2, Resample::Lanczos).is_err());
-    assert!(resize(&CpuTensor::from_data(vec![3, 0, 4], vec![]), 2, 2, Resample::Lanczos).is_err());
+    assert!(resize(
+        &CpuTensor::from_data(vec![3, 0, 4], vec![]),
+        2,
+        2,
+        Resample::Lanczos
+    )
+    .is_err());
     assert!(preprocess(
         &CpuTensor::from_data(vec![3, 2, 2], vec![0.0; 12]),
-        &ImagePreprocessConfig { tile_size: Some(0), ..cfg }
+        &ImagePreprocessConfig {
+            tile_size: Some(0),
+            ..cfg
+        }
     )
     .is_err());
 
@@ -698,7 +831,10 @@ fn image_decode_and_validation_guards() {
     assert!(ValidatedImageInput::decode(&ImageInput::Pixels { rgb: bad }).is_err());
     let png = encode_png(&[0, 0, 0], 1, 1);
     let v = ValidatedImageInput::decode(&ImageInput::Bytes(png)).unwrap();
-    assert_eq!((v.width, v.height, v.format), (1, 1, ValidatedImageFormat::Png));
+    assert_eq!(
+        (v.width, v.height, v.format),
+        (1, 1, ValidatedImageFormat::Png)
+    );
 
     // Decompression bomb PNG rejected before materializing 65535x65535
     let crc32 = |bytes: &[u8]| -> u32 {
@@ -706,7 +842,11 @@ fn image_decode_and_validation_guards() {
         for &b in bytes {
             c ^= b as u32;
             for _ in 0..8 {
-                c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+                c = if c & 1 != 0 {
+                    (c >> 1) ^ 0xEDB8_8320
+                } else {
+                    c >> 1
+                };
             }
         }
         !c
@@ -736,7 +876,11 @@ fn image_decode_and_validation_guards() {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let fifo = dir.join("frame.png");
-        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
         assert!(decode_rgb(&fifo).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }

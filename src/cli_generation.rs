@@ -194,8 +194,8 @@ pub(crate) fn run_single_prompt_metal(
         return Err(anyhow::Error::new(Cancelled));
     }
 
-    let mut session = ember::metal::MetalLlamaSession::try_new(model, max_seq_len)
-        .map_err(anyhow::Error::msg)?;
+    let mut session =
+        ember::metal::MetalLlamaSession::try_new(model, max_seq_len).map_err(anyhow::Error::msg)?;
     log::info!("metal backend active: {}", session.device_name());
 
     let greedy = args.temperature == 0.0;
@@ -236,7 +236,8 @@ pub(crate) fn run_single_prompt_metal(
 
     if greedy {
         if let Some((tok0, _logit0)) = pending_greedy.take() {
-            let mut next_token = validate_generated_token(tokenizer, tok0 as usize, model_vocab_size)?;
+            let mut next_token =
+                validate_generated_token(tokenizer, tok0 as usize, model_vocab_size)?;
             if !eos_ids.contains(&next_token) && args.max_tokens > 0 {
                 generated.push(next_token);
                 const GREEDY_CHUNK: usize = 8;
@@ -277,7 +278,10 @@ pub(crate) fn run_single_prompt_metal(
                             );
                         }
                         if eos_ids.contains(&tok) {
-                            log::info!("eos token reached after {} generated tokens", generated.len());
+                            log::info!(
+                                "eos token reached after {} generated tokens",
+                                generated.len()
+                            );
                             hit_eos = true;
                             break;
                         }
@@ -299,7 +303,8 @@ pub(crate) fn run_single_prompt_metal(
 
             let next_token_usize =
                 sample_token(&logits, args.temperature, args.top_k, args.top_p, &mut rng);
-            let next_token = validate_generated_token(tokenizer, next_token_usize, model_vocab_size)?;
+            let next_token =
+                validate_generated_token(tokenizer, next_token_usize, model_vocab_size)?;
             if eos_ids.contains(&next_token) {
                 log::info!("eos token reached after {} generated tokens", step);
                 break;

@@ -54,8 +54,16 @@ fn store_open_read_only_and_legacy_safety() {
 #[test]
 fn theme_form_validation_and_excerpt() {
     assert_eq!(
-        (AppearanceMode::System.next(), AppearanceMode::Dark.next(), AppearanceMode::Light.next()),
-        (AppearanceMode::Dark, AppearanceMode::Light, AppearanceMode::System)
+        (
+            AppearanceMode::System.next(),
+            AppearanceMode::Dark.next(),
+            AppearanceMode::Light.next()
+        ),
+        (
+            AppearanceMode::Dark,
+            AppearanceMode::Light,
+            AppearanceMode::System
+        )
     );
     assert!(AppearanceMode::System.is_dark(true) && !AppearanceMode::System.is_dark(false));
     let (dark, light) = (theme::dark(), theme::light());
@@ -73,13 +81,23 @@ fn theme_form_validation_and_excerpt() {
     f.value = "abc".into();
     assert!(f.build_run_request().is_err());
     f.value = "0.25".into();
-    assert_eq!(parse_run_request(&f.build_run_request().unwrap()).unwrap().factor, 0.25);
+    assert_eq!(
+        parse_run_request(&f.build_run_request().unwrap())
+            .unwrap()
+            .factor,
+        0.25
+    );
 
     let mut f = form();
     f.layer = "7".into();
     f.source_layer = "9".into();
     f.op = "replace".into();
-    assert_eq!(parse_run_request(&f.build_run_request().unwrap()).unwrap().source_layer, Some(6));
+    assert_eq!(
+        parse_run_request(&f.build_run_request().unwrap())
+            .unwrap()
+            .source_layer,
+        Some(6)
+    );
 
     let mut zeroed = form();
     zeroed.op = "replace".into();
@@ -87,7 +105,10 @@ fn theme_form_validation_and_excerpt() {
     let mut target = form();
     target.op = "zero".into();
     let edited = zeroed.with_spec(&target.spec_text().unwrap()).unwrap();
-    assert_eq!((edited.op.as_str(), edited.source.as_str()), ("zero", "capture"));
+    assert_eq!(
+        (edited.op.as_str(), edited.source.as_str()),
+        ("zero", "capture")
+    );
 
     assert_eq!(truncate_chars("المدينة المنورة", 7), "المدينة…");
     assert_eq!(truncate_chars("اختبار", 20), "اختبار");
@@ -108,7 +129,10 @@ fn inline_diff_and_bidi_line_marks() {
     assert_eq!(divergence_offset("cafe\u{301} au", "cafe au"), 0);
     assert_eq!(divergence_offset("a 👍🏽", "a 👍🏿"), 2);
     assert_eq!(divergence_offset("a 👩\u{200d}💻", "a 👩\u{200d}🔬"), 2);
-    assert_eq!(divergence_offset("今天很好。我喜欢猫", "今天很好。我喜欢狗"), "今天很好。".len());
+    assert_eq!(
+        divergence_offset("今天很好。我喜欢猫", "今天很好。我喜欢狗"),
+        "今天很好。".len()
+    );
     assert_eq!(divergence_offset("قال، ذهب", "قال، نام"), "قال، ".len());
 
     // Latin inline vs Arabic RTL break & line-end start
@@ -130,5 +154,8 @@ fn inline_diff_and_bidi_line_marks() {
         line_marks("ab\ncd\nef", Some(1..7)),
         vec![("ab", Some(1..2)), ("cd", Some(0..2)), ("ef", Some(0..1))]
     );
-    assert_eq!(line_marks("ab\ncd", Some(2..3)), vec![("ab", None), ("cd", None)]);
+    assert_eq!(
+        line_marks("ab\ncd", Some(2..3)),
+        vec![("ab", None), ("cd", None)]
+    );
 }

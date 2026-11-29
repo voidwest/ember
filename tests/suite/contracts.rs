@@ -45,7 +45,10 @@ fn architecture_dispatch_mapping_and_conflicts() {
         assert_eq!(EngineFamily::from_alias(family.label()), Some(family));
         let loader = loader_with_value(Some(GgufValue::Str(name.into())));
         assert_eq!(resolve_engine_family(&loader).unwrap(), (family, name));
-        assert_eq!(resolve_generation_architecture("auto", &loader).unwrap(), engine);
+        assert_eq!(
+            resolve_generation_architecture("auto", &loader).unwrap(),
+            engine
+        );
         assert!(resolve_generation_architecture(family.label(), &loader).is_ok());
         for (_, other, _) in declared {
             if other != family {
@@ -58,11 +61,17 @@ fn architecture_dispatch_mapping_and_conflicts() {
 #[test]
 fn invalid_architectures_fail_closed() {
     let missing = loader_with_value(None);
-    assert_eq!(resolve_engine_family(&missing).unwrap_err(), ArchitectureError::Missing);
+    assert_eq!(
+        resolve_engine_family(&missing).unwrap_err(),
+        ArchitectureError::Missing
+    );
     assert!(resolve_generation_architecture("auto", &missing).is_err());
 
     let non_str = loader_with_value(Some(GgufValue::U32(7)));
-    assert_eq!(resolve_engine_family(&non_str).unwrap_err(), ArchitectureError::NotAString);
+    assert_eq!(
+        resolve_engine_family(&non_str).unwrap_err(),
+        ArchitectureError::NotAString
+    );
     assert!(resolve_generation_architecture("auto", &non_str).is_err());
 
     for bogus in ["phi3", "llamma", "llama2", "mixtral", "", "LLAMA", "qwen4"] {
@@ -75,8 +84,12 @@ fn invalid_architectures_fail_closed() {
         assert!(resolve_generation_architecture("auto", &loader).is_err());
     }
 
-    assert!(ArchitectureError::Missing.to_string().contains("general.architecture"));
-    assert!(ArchitectureError::NotAString.to_string().contains("must be a string"));
+    assert!(ArchitectureError::Missing
+        .to_string()
+        .contains("general.architecture"));
+    assert!(ArchitectureError::NotAString
+        .to_string()
+        .contains("must be a string"));
     let msg = ArchitectureError::Unsupported("phi3".into()).to_string();
     assert!(msg.contains("phi3") && msg.contains("qwen2"));
 }
@@ -91,7 +104,10 @@ fn infertrace_schema_roundtrip_and_rejection() {
         run_metadata: None,
     };
     let doc = InferTraceDocument::new(Some(rep("prefill")), Some(rep("decode")));
-    assert_eq!((doc.schema.as_str(), doc.schema_version), (TRACE_SCHEMA, TRACE_SCHEMA_MAJOR));
+    assert_eq!(
+        (doc.schema.as_str(), doc.schema_version),
+        (TRACE_SCHEMA, TRACE_SCHEMA_MAJOR)
+    );
     let back = parse_infertrace_document(&serde_json::to_string(&doc).unwrap()).unwrap();
     assert_eq!(back.decode.unwrap().total_duration_ns, 1234);
 
@@ -99,7 +115,10 @@ fn infertrace_schema_roundtrip_and_rejection() {
     let additive = format!(
         r#"{{"schema":"{TRACE_SCHEMA}","schema_version":1,"prefill":null,"decode":null,"future":[1,2]}}"#
     );
-    assert_eq!(parse_infertrace_document(&additive).unwrap().schema, TRACE_SCHEMA);
+    assert_eq!(
+        parse_infertrace_document(&additive).unwrap().schema,
+        TRACE_SCHEMA
+    );
 
     // Legacy unnamed, non-string, unknown major, and malformed JSON rejected
     assert!(matches!(
@@ -144,7 +163,11 @@ fn inspect_gguf_diff_and_plan_reports() {
             data: vec![1.0],
         })
         .collect();
-    std::fs::write(&many_path, build_gguf(&tensors, &[kv_string("general.name", "test")])).unwrap();
+    std::fs::write(
+        &many_path,
+        build_gguf(&tensors, &[kv_string("general.name", "test")]),
+    )
+    .unwrap();
     let rep = inspect_path(&many_path, true).unwrap();
     assert_eq!(rep.kind, FileKind::Gguf);
     assert_eq!(rep.sha256.as_ref().unwrap().len(), 64);
@@ -171,7 +194,10 @@ fn inspect_gguf_diff_and_plan_reports() {
     let llama_path = temp_path("tiny-llama.gguf");
     std::fs::write(&llama_path, tiny_llama_gguf()).unwrap();
     let plan = inspect_plan(&llama_path, "auto", "planned").unwrap();
-    assert_eq!((plan.architecture.as_str(), plan.execution.as_str()), ("llama", "planned"));
+    assert_eq!(
+        (plan.architecture.as_str(), plan.execution.as_str()),
+        ("llama", "planned")
+    );
     assert_eq!(plan.plan.kernel_revision, ember::plan::PLAN_KERNEL_REVISION);
     assert!(inspect_plan(&llama_path, "gpt2", "planned").is_err());
     assert!(inspect_plan(&llama_path, "auto", "turbo").is_err());
@@ -202,7 +228,9 @@ fn parallel_ops_match_serial_bits() {
     let n = 1 << 20;
     let g = CpuTensor::from_data(
         vec![n],
-        (0..n).map(|i| ((i * 104_729) % 4000) as f32 / 100.0 - 20.0).collect(),
+        (0..n)
+            .map(|i| ((i * 104_729) % 4000) as f32 / 100.0 - 20.0)
+            .collect(),
     );
     assert_eq!(g.gelu_tanh().data(), g.par_gelu_tanh().data());
 }

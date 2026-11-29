@@ -33,7 +33,12 @@ fn rewrite_checksums(root: &Path, manifest: &BundleManifest) {
         .files
         .iter()
         .filter(|name| !matches!(name.as_str(), "checksums.sha256" | "verification.json"))
-        .map(|name| format!("{}  {name}\n", sha256_hex(&std::fs::read(root.join(name)).unwrap())))
+        .map(|name| {
+            format!(
+                "{}  {name}\n",
+                sha256_hex(&std::fs::read(root.join(name)).unwrap())
+            )
+        })
         .collect::<String>();
     std::fs::write(root.join("checksums.sha256"), checksums).unwrap();
 }
@@ -62,7 +67,10 @@ fn assert_verification_failure(tag: &str, mutate: impl FnOnce(&Path), expect_fai
     assert!(!report.ok);
     let names = failed_names(&report);
     for expected in expect_failed {
-        assert!(names.contains(expected), "missing {expected:?} among {names:?}");
+        assert!(
+            names.contains(expected),
+            "missing {expected:?} among {names:?}"
+        );
     }
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -113,7 +121,11 @@ fn valid_read_only_read_once_and_forged_report() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    assert!(report.ok && report.checks.len() == 22, "{:?}", report.checks);
+    assert!(
+        report.ok && report.checks.len() == 22,
+        "{:?}",
+        report.checks
+    );
     assert!(!root.join("verification.json").exists());
     let after: Vec<_> = std::fs::read_dir(&root)
         .unwrap()
@@ -131,7 +143,9 @@ fn valid_read_only_read_once_and_forged_report() {
     std::fs::write(root.join("captures/tensors.safetensors"), b"x").unwrap();
     assert_eq!(loaded.file("outputs.jsonl").unwrap(), outputs.as_slice());
     assert_eq!(
-        loaded.tensor_f32_by_name("cap-1/i1/residual-post-mlp/0").unwrap(),
+        loaded
+            .tensor_f32_by_name("cap-1/i1/residual-post-mlp/0")
+            .unwrap(),
         testutil::sample_rows()
     );
     let _ = std::fs::remove_dir_all(&root);
@@ -144,7 +158,13 @@ fn valid_read_only_read_once_and_forged_report() {
     let root = testutil::sample_bundle("forged-report");
     std::fs::write(root.join("verification.json"), forged.to_string()).unwrap();
     let report = verify_bundle(&root, &VerifyOptions::default()).unwrap();
-    assert!(report.ok && report.warnings.iter().any(|w| w.contains("verification.json")));
+    assert!(
+        report.ok
+            && report
+                .warnings
+                .iter()
+                .any(|w| w.contains("verification.json"))
+    );
     let mut bytes = std::fs::read(root.join("outputs.jsonl")).unwrap();
     bytes.push(b'\n');
     std::fs::write(root.join("outputs.jsonl"), bytes).unwrap();
@@ -156,7 +176,8 @@ fn valid_read_only_read_once_and_forged_report() {
         |root| {
             std::fs::write(root.join("verification.json"), forged.to_string()).unwrap();
             let path = root.join("manifest.json");
-            let mut m: BundleManifest = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let mut m: BundleManifest =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
             m.files.push("verification.json".into());
             std::fs::write(&path, serde_json::to_vec(&m).unwrap()).unwrap();
         },
@@ -177,7 +198,13 @@ fn resolved_experiment_and_semantic_anchor() {
     let spec = String::from_utf8(fixture("experiment.toml")).unwrap();
     let resolved = fixture("resolved-experiment.json");
     let semantic = parse_semantic_manifest(&fixture("semantic-manifest.json")).unwrap();
-    assert_eq!(bind_resolved_experiment(&spec, &resolved, &semantic).unwrap().generation.max_new_tokens, 8);
+    assert_eq!(
+        bind_resolved_experiment(&spec, &resolved, &semantic)
+            .unwrap()
+            .generation
+            .max_new_tokens,
+        8
+    );
     let edit = |change: &dyn Fn(&mut serde_json::Value)| {
         let mut v: serde_json::Value = serde_json::from_slice(&resolved).unwrap();
         change(&mut v);
@@ -198,7 +225,12 @@ fn resolved_experiment_and_semantic_anchor() {
         .contains("semantic manifest"));
     assert!(edit(&|v| v["execution"]["threads"] = 2.into()).is_ok());
     assert!(edit(&|v| v["output"]["directory"] = "runs/x".into()).is_ok());
-    assert!(bind_resolved_experiment(&spec.replace("max_new_tokens = 8", "max_new_tokens = 9"), &resolved, &semantic).is_err());
+    assert!(bind_resolved_experiment(
+        &spec.replace("max_new_tokens = 8", "max_new_tokens = 9"),
+        &resolved,
+        &semantic
+    )
+    .is_err());
 
     // External semantic-hash anchor rejects a resealed bundle
     let root = testutil::sample_bundle("anchor");
@@ -207,7 +239,11 @@ fn resolved_experiment_and_semantic_anchor() {
         expected_semantic_hash: Some(h.to_string()),
         ..VerifyOptions::default()
     };
-    assert!(verify_bundle(&root, &anchored(&original.semantic_hash.to_uppercase())).unwrap().ok);
+    assert!(
+        verify_bundle(&root, &anchored(&original.semantic_hash.to_uppercase()))
+            .unwrap()
+            .ok
+    );
     let mut sem = read_semantic_manifest(&root).unwrap();
     sem.experiment.name = "edited".into();
     reseal(&root, &mut sem);
@@ -228,7 +264,11 @@ fn resealed_schema_plan_and_uncovered_content_fail() {
         serde_json::from_slice(&std::fs::read(root.join("manifest.json")).unwrap()).unwrap();
     manifest.files.push("notes.md".into());
     manifest.files.sort();
-    std::fs::write(root.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+    std::fs::write(
+        root.join("manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
     let mut sem = read_semantic_manifest(&root).unwrap();
     reseal(&root, &mut sem);
     let anchored = VerifyOptions {
@@ -247,7 +287,8 @@ fn resealed_schema_plan_and_uncovered_content_fail() {
     let mut sem = read_semantic_manifest(&root).unwrap();
     reseal(&root, &mut sem);
     let mut val: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(root.join("semantic-manifest.json")).unwrap()).unwrap();
+        serde_json::from_slice(&std::fs::read(root.join("semantic-manifest.json")).unwrap())
+            .unwrap();
     val["model"]["note"] = "unchecked".into();
     let bytes = crate::v05::manifest::canonical_json(&val).unwrap();
     std::fs::write(root.join("semantic-manifest.json"), &bytes).unwrap();
@@ -289,7 +330,8 @@ fn resealed_schema_plan_and_uncovered_content_fail() {
         let mut sem = read_semantic_manifest(&root).unwrap();
         let expected = if change_schema {
             let p = root.join("execution-plan.json");
-            let mut plan: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+            let mut plan: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
             plan["schema_version"] = serde_json::json!(2);
             sem.execution.plan_hash = testutil::fixture_plan_hash(&mut plan);
             std::fs::write(p, serde_json::to_vec(&plan).unwrap()).unwrap();
@@ -299,87 +341,124 @@ fn resealed_schema_plan_and_uncovered_content_fail() {
             "execution plan identity"
         };
         reseal(&root, &mut sem);
-        assert_eq!(failed_names(&verify_bundle(&root, &VerifyOptions::default()).unwrap()), [expected]);
+        assert_eq!(
+            failed_names(&verify_bundle(&root, &VerifyOptions::default()).unwrap()),
+            [expected]
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }
 
 #[test]
 fn bundle_tampering_and_corruption_fail() {
-    assert_verification_failure("extra-file", |r| {
-        std::fs::write(r.join("unindexed.bin"), b"extra").unwrap();
-    }, &["bundle file inventory"]);
+    assert_verification_failure(
+        "extra-file",
+        |r| {
+            std::fs::write(r.join("unindexed.bin"), b"extra").unwrap();
+        },
+        &["bundle file inventory"],
+    );
 
-    assert_verification_failure("missing-checksum", |r| {
-        let p = r.join("checksums.sha256");
-        let kept: Vec<_> = std::fs::read_to_string(&p)
-            .unwrap()
-            .lines()
-            .filter(|l| !l.ends_with("  outputs.jsonl"))
-            .map(str::to_owned)
-            .collect();
-        std::fs::write(p, kept.join("\n")).unwrap();
-    }, &["checksums"]);
+    assert_verification_failure(
+        "missing-checksum",
+        |r| {
+            let p = r.join("checksums.sha256");
+            let kept: Vec<_> = std::fs::read_to_string(&p)
+                .unwrap()
+                .lines()
+                .filter(|l| !l.ends_with("  outputs.jsonl"))
+                .map(str::to_owned)
+                .collect();
+            std::fs::write(p, kept.join("\n")).unwrap();
+        },
+        &["checksums"],
+    );
 
-    assert_verification_failure("corrupt", |r| {
-        let p = r.join("captures/tensors.safetensors");
-        let mut b = std::fs::read(&p).unwrap();
-        *b.last_mut().unwrap() ^= 0xFF;
-        std::fs::write(p, b).unwrap();
-    }, &["checksums", "tensor payload"]);
+    assert_verification_failure(
+        "corrupt",
+        |r| {
+            let p = r.join("captures/tensors.safetensors");
+            let mut b = std::fs::read(&p).unwrap();
+            *b.last_mut().unwrap() ^= 0xFF;
+            std::fs::write(p, b).unwrap();
+        },
+        &["checksums", "tensor payload"],
+    );
 
-    assert_verification_failure("removed", |r| {
-        std::fs::remove_file(r.join("captures/index.jsonl")).unwrap();
-    }, &["required files"]);
+    assert_verification_failure(
+        "removed",
+        |r| {
+            std::fs::remove_file(r.join("captures/index.jsonl")).unwrap();
+        },
+        &["required files"],
+    );
 
-    assert_verification_failure("altered", |r| {
-        let p = r.join("semantic-manifest.json");
-        let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
-        v["experiment"]["name"] = serde_json::json!("tampered");
-        std::fs::write(p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
-    }, &["semantic hash"]);
+    assert_verification_failure(
+        "altered",
+        |r| {
+            let p = r.join("semantic-manifest.json");
+            let mut v: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+            v["experiment"]["name"] = serde_json::json!("tampered");
+            std::fs::write(p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+        },
+        &["semantic hash"],
+    );
 
-    assert_verification_failure("extra-tensor", |r| {
-        let extra = crate::v05::safetensors::serialize(&[
-            crate::v05::safetensors::TensorData {
-                name: "cap-1/i1/residual-post-mlp/0",
-                dtype: crate::v05::safetensors::TensorDType::F32,
-                shape: &[1, 4],
-                bytes: &[0u8; 16],
-            },
-            crate::v05::safetensors::TensorData {
-                name: "rogue/i1/residual-post-mlp/0",
-                dtype: crate::v05::safetensors::TensorDType::F32,
-                shape: &[1, 4],
-                bytes: &[0u8; 16],
-            },
-        ])
-        .unwrap();
-        std::fs::write(r.join("captures/tensors.safetensors"), extra).unwrap();
-        let mut sem = read_semantic_manifest(r).unwrap();
-        reseal(r, &mut sem);
-    }, &["tensor payload"]);
+    assert_verification_failure(
+        "extra-tensor",
+        |r| {
+            let extra = crate::v05::safetensors::serialize(&[
+                crate::v05::safetensors::TensorData {
+                    name: "cap-1/i1/residual-post-mlp/0",
+                    dtype: crate::v05::safetensors::TensorDType::F32,
+                    shape: &[1, 4],
+                    bytes: &[0u8; 16],
+                },
+                crate::v05::safetensors::TensorData {
+                    name: "rogue/i1/residual-post-mlp/0",
+                    dtype: crate::v05::safetensors::TensorDType::F32,
+                    shape: &[1, 4],
+                    bytes: &[0u8; 16],
+                },
+            ])
+            .unwrap();
+            std::fs::write(r.join("captures/tensors.safetensors"), extra).unwrap();
+            let mut sem = read_semantic_manifest(r).unwrap();
+            reseal(r, &mut sem);
+        },
+        &["tensor payload"],
+    );
 
-    assert_verification_failure("dup-tensor-name", |r| {
-        let p = r.join("captures/index.jsonl");
-        let text = std::fs::read_to_string(&p).unwrap();
-        let mut entry: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
-        entry["capture_id"] = "shadow".into();
-        entry["shape"] = serde_json::json!([9, 9]);
-        std::fs::write(&p, format!("{entry}\n{text}")).unwrap();
-        let mut sem = read_semantic_manifest(r).unwrap();
-        reseal(r, &mut sem);
-    }, &["tensor payload"]);
+    assert_verification_failure(
+        "dup-tensor-name",
+        |r| {
+            let p = r.join("captures/index.jsonl");
+            let text = std::fs::read_to_string(&p).unwrap();
+            let mut entry: serde_json::Value =
+                serde_json::from_str(text.lines().next().unwrap()).unwrap();
+            entry["capture_id"] = "shadow".into();
+            entry["shape"] = serde_json::json!([9, 9]);
+            std::fs::write(&p, format!("{entry}\n{text}")).unwrap();
+            let mut sem = read_semantic_manifest(r).unwrap();
+            reseal(r, &mut sem);
+        },
+        &["tensor payload"],
+    );
 
-    assert_verification_failure("traversal-oracle", |r| {
-        let victim = r.parent().unwrap().join("ember-victim.txt");
-        std::fs::write(&victim, b"secret").unwrap();
-        let h = sha256_hex(b"secret");
-        let p = r.join("checksums.sha256");
-        let mut text = std::fs::read_to_string(&p).unwrap();
-        text.push_str(&format!("{h}  ../ember-victim.txt\n"));
-        std::fs::write(p, text).unwrap();
-    }, &["checksums"]);
+    assert_verification_failure(
+        "traversal-oracle",
+        |r| {
+            let victim = r.parent().unwrap().join("ember-victim.txt");
+            std::fs::write(&victim, b"secret").unwrap();
+            let h = sha256_hex(b"secret");
+            let p = r.join("checksums.sha256");
+            let mut text = std::fs::read_to_string(&p).unwrap();
+            text.push_str(&format!("{h}  ../ember-victim.txt\n"));
+            std::fs::write(p, text).unwrap();
+        },
+        &["checksums"],
+    );
 
     // Duplicate checksum path & incomplete bundle
     let root = testutil::sample_bundle("dup-checksum");
@@ -418,7 +497,11 @@ fn symlinks_are_rejected_for_files_and_dirs() {
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&outside);
 
-    for name in ["manifest.json", "captures/tensors.safetensors", "verification.json"] {
+    for name in [
+        "manifest.json",
+        "captures/tensors.safetensors",
+        "verification.json",
+    ] {
         let root = testutil::sample_bundle("symlink");
         let path = root.join(name);
         if path.exists() {
@@ -476,7 +559,14 @@ fn deep_metadata_and_model_hash_checks() {
     let b = testutil::sample_bundle("deep");
     let fake_model = temp_root("fake-model.gguf");
     std::fs::write(&fake_model, b"not a model").unwrap();
-    let rep = verify_bundle(&b, &VerifyOptions { model_path: Some(fake_model.clone()), ..Default::default() }).unwrap();
+    let rep = verify_bundle(
+        &b,
+        &VerifyOptions {
+            model_path: Some(fake_model.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     assert!(!rep.ok && failed_names(&rep).contains(&"deep model sha256"));
     let _ = std::fs::remove_file(&fake_model);
     let _ = std::fs::remove_dir_all(&b);

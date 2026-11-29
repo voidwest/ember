@@ -32,8 +32,8 @@ fn main() {
 
     if target_os == "macos" && std::env::var_os("CARGO_FEATURE_METAL").is_some() {
         let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR set by cargo"));
-        let msl = fs::read_to_string("cpp/metal_kernels.metal")
-            .expect("read cpp/metal_kernels.metal");
+        let msl =
+            fs::read_to_string("cpp/metal_kernels.metal").expect("read cpp/metal_kernels.metal");
         let embedded = format!(
             "static const char* const kEmberMetalShadersSource = R\"EMBER_MSL(\n{msl}\n)EMBER_MSL\";\n"
         );

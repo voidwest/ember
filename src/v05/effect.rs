@@ -571,27 +571,60 @@ mod tests {
         let mut bounded = SplitMix64(9);
         assert!((0..1000).all(|_| bounded.below(7) < 7));
         let sorted = [0.0, 10.0, 20.0, 30.0, 40.0];
-        assert_eq!((quantile(&sorted, 0.0), quantile(&sorted, 0.5), quantile(&sorted, 0.125), quantile(&sorted, 1.0)), (0.0, 20.0, 5.0, 40.0));
+        assert_eq!(
+            (
+                quantile(&sorted, 0.0),
+                quantile(&sorted, 0.5),
+                quantile(&sorted, 0.125),
+                quantile(&sorted, 1.0)
+            ),
+            (0.0, 20.0, 5.0, 40.0)
+        );
 
         // Summary values, determinism, edge cases
         let s = summarize(&[1.0, 2.0, 3.0, 4.0], 0.95, 2000, 7);
-        assert_eq!((s.n, s.mean, s.positive, s.negative, s.zero, s.sign_test_p), (4, 2.5, 4, 0, 0, Some(0.125)));
+        assert_eq!(
+            (s.n, s.mean, s.positive, s.negative, s.zero, s.sign_test_p),
+            (4, 2.5, 4, 0, 0, Some(0.125))
+        );
         assert_eq!(s.sd, Some(json_stable((5.0f64 / 3.0).sqrt())));
-        assert_eq!(s.standard_error, Some(json_stable((5.0f64 / 3.0).sqrt() / 2.0)));
+        assert_eq!(
+            s.standard_error,
+            Some(json_stable((5.0f64 / 3.0).sqrt() / 2.0))
+        );
         assert!((1.0..2.5).contains(&s.ci_low.unwrap()) && s.ci_high.unwrap() > 2.5);
 
         let mixed = [0.5, -1.25, 3.0, 2.0, 0.0, 1.5];
         let a = summarize(&mixed, 0.9, 1000, 1);
         assert_eq!(a, summarize(&mixed, 0.9, 1000, 1));
-        assert_eq!((a.positive, a.negative, a.zero, a.sign_test_p), (4, 1, 1, Some(0.375)));
+        assert_eq!(
+            (a.positive, a.negative, a.zero, a.sign_test_p),
+            (4, 1, 1, Some(0.375))
+        );
 
         let one = summarize(&[-2.0], 0.95, 100, 0);
-        assert_eq!((one.sd, one.standard_error, one.ci_low, one.ci_high), (None, None, None, None));
+        assert_eq!(
+            (one.sd, one.standard_error, one.ci_low, one.ci_high),
+            (None, None, None, None)
+        );
         let constant = summarize(&[1.5; 5], 0.95, 200, 3);
-        assert_eq!((constant.sd, constant.ci_low, constant.ci_high), (Some(0.0), Some(1.5), Some(1.5)));
-        assert_eq!((summarize(&[1.0, 2.0], 0.95, 0, 0).ci_low, summarize(&[1.0, 2.0], 1.5, 10, 0).ci_high.is_some()), (None, true));
+        assert_eq!(
+            (constant.sd, constant.ci_low, constant.ci_high),
+            (Some(0.0), Some(1.5), Some(1.5))
+        );
+        assert_eq!(
+            (
+                summarize(&[1.0, 2.0], 0.95, 0, 0).ci_low,
+                summarize(&[1.0, 2.0], 1.5, 10, 0).ci_high.is_some()
+            ),
+            (None, true)
+        );
         assert!(check_resamples(0).is_err() && check_resamples(1 << 40).is_err());
-        assert!(check_confidence(1.5).is_err() && check_confidence(f64::NAN).is_err() && check_confidence(0.95).is_ok());
+        assert!(
+            check_confidence(1.5).is_err()
+                && check_confidence(f64::NAN).is_err()
+                && check_confidence(0.95).is_ok()
+        );
     }
 
     const SPEC: &str = r#"
@@ -649,9 +682,28 @@ foil = 6
     #[test]
     fn effect_table_defaults_validation_and_matching() {
         let effect = parse(SPEC).unwrap();
-        assert_eq!((effect.capture.as_str(), effect.confidence, effect.resamples, effect.seed), ("answer", 0.95, 10_000, 0));
-        assert_eq!(effect.targets.iter().map(|t| t.input.as_str()).collect::<Vec<_>>(), ["a", "b"]);
-        let baseline = crate::v05::sweep::SweepDefinition::parse(SPEC).unwrap().baseline().unwrap().text;
+        assert_eq!(
+            (
+                effect.capture.as_str(),
+                effect.confidence,
+                effect.resamples,
+                effect.seed
+            ),
+            ("answer", 0.95, 10_000, 0)
+        );
+        assert_eq!(
+            effect
+                .targets
+                .iter()
+                .map(|t| t.input.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        let baseline = crate::v05::sweep::SweepDefinition::parse(SPEC)
+            .unwrap()
+            .baseline()
+            .unwrap()
+            .text;
         assert!(!baseline.contains("[sweep") && !baseline.contains("targets"));
 
         for (from, to, expected) in [
@@ -661,22 +713,53 @@ foil = 6
             ("input = \"b\"", "input = \"z\"", "no input"),
             ("target = 5", "target = 6", "must differ"),
             ("target = \" x\"", "target = \"\"", "empty"),
-            ("capture = \"answer\"", "capture = \"answer\"\nconfidence = 1.0", "between 0 and 1"),
-            ("capture = \"answer\"", "capture = \"answer\"\nresamples = 10", "resamples 10"),
-            ("capture = \"answer\"", "capture = \"answer\"\nmetric = \"other\"", "unknown field"),
-            ("id = \"answer\"\nsite = \"logits\"", "id = \"answer\"\nsite = \"logits\"\ninputs = [\"a\"]", "does not apply to input"),
-            ("id = \"answer\"\nsite = \"logits\"", "id = \"answer\"\nsite = \"logits\"\nstorage = \"summary-only\"", "summary only"),
+            (
+                "capture = \"answer\"",
+                "capture = \"answer\"\nconfidence = 1.0",
+                "between 0 and 1",
+            ),
+            (
+                "capture = \"answer\"",
+                "capture = \"answer\"\nresamples = 10",
+                "resamples 10",
+            ),
+            (
+                "capture = \"answer\"",
+                "capture = \"answer\"\nmetric = \"other\"",
+                "unknown field",
+            ),
+            (
+                "id = \"answer\"\nsite = \"logits\"",
+                "id = \"answer\"\nsite = \"logits\"\ninputs = [\"a\"]",
+                "does not apply to input",
+            ),
+            (
+                "id = \"answer\"\nsite = \"logits\"",
+                "id = \"answer\"\nsite = \"logits\"\nstorage = \"summary-only\"",
+                "summary only",
+            ),
         ] {
             let err = parse(&SPEC.replacen(from, to, 1)).unwrap_err();
             assert!(err.contains(expected), "{to}: {err}");
         }
-        let missing_target = SPEC.replace("\n[[sweep.effect.targets]]\ninput = \"a\"\ntarget = 5\nfoil = 6\n", "");
-        assert!(parse(&missing_target).unwrap_err().contains("has no target"));
+        let missing_target = SPEC.replace(
+            "\n[[sweep.effect.targets]]\ninput = \"a\"\ntarget = 5\nfoil = 6\n",
+            "",
+        );
+        assert!(parse(&missing_target)
+            .unwrap_err()
+            .contains("has no target"));
 
         // Matching & text token resolution
-        let tok = |id| MetricToken { token_id: id, piece: String::new() };
+        let tok = |id| MetricToken {
+            token_id: id,
+            piece: String::new(),
+        };
         let mut record = effect
-            .record(|r| match r { TokenRef::Id(id) => Ok(tok(*id)), TokenRef::Text(_) => Ok(tok(9)) })
+            .record(|r| match r {
+                TokenRef::Id(id) => Ok(tok(*id)),
+                TokenRef::Text(_) => Ok(tok(9)),
+            })
             .unwrap();
         assert_eq!(effect.matches(&record, |_| None), (true, 1));
         assert_eq!(effect.matches(&record, |_| Some(Ok(9))), (true, 0));
@@ -684,7 +767,10 @@ foil = 6
         record.targets[0].foil.token_id = 4;
         assert!(!effect.matches(&record, |_| None).0);
         assert!(effect
-            .record(|r| match r { TokenRef::Id(id) => Ok(tok(*id)), TokenRef::Text(_) => Ok(tok(7)) })
+            .record(|r| match r {
+                TokenRef::Id(id) => Ok(tok(*id)),
+                TokenRef::Text(_) => Ok(tok(7)),
+            })
             .unwrap_err()
             .contains("same token 7"));
     }

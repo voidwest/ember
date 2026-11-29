@@ -322,9 +322,8 @@ pub mod metal {
     ) -> Result<*mut EngineHandle, String> {
         let mut err = [0u8; 512];
         // SAFETY: caller upholds pointer lifetimes in `desc`.
-        let handle = unsafe {
-            ember_metal_llama_create(desc, max_context_len, err.as_mut_ptr(), err.len())
-        };
+        let handle =
+            unsafe { ember_metal_llama_create(desc, max_context_len, err.as_mut_ptr(), err.len()) };
         if handle.is_null() {
             return Err(read_c_string(&err));
         }

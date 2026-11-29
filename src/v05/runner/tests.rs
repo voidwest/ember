@@ -76,7 +76,10 @@ kind = "prompt-final"
 [output]
 directory = "runs/runner-test"
 "#;
-    RawExperimentSpec::from_toml_str(text).unwrap().resolve().unwrap()
+    RawExperimentSpec::from_toml_str(text)
+        .unwrap()
+        .resolve()
+        .unwrap()
 }
 
 fn model_ctx() -> ModelContext<'static> {
@@ -135,11 +138,17 @@ directory = "runs/heads-test"
     RawExperimentSpec::from_toml_str(&text)?.resolve()
 }
 
-fn fire_heads(spec: &ExperimentSpecV1, values: &mut [f32]) -> Result<V05Experiment, ExperimentError> {
+fn fire_heads(
+    spec: &ExperimentSpecV1,
+    values: &mut [f32],
+) -> Result<V05Experiment, ExperimentError> {
     let mut e = new_experiment(spec, 0);
     let ctx = exec_ctx(model_ctx(), ExecutionPhase::Prefill, 0, 3);
     e.before_prefill(&ctx)?;
-    e.before_o_proj(&LayerContext::new(ctx, 0), &mut TensorAccess::new(3, 4, values))?;
+    e.before_o_proj(
+        &LayerContext::new(ctx, 0),
+        &mut TensorAccess::new(3, 4, values),
+    )?;
     Ok(e)
 }
 
@@ -150,37 +159,78 @@ fn checksum_routing_and_before_prefill() {
     let values: Vec<f32> = (0u32..1027)
         .map(|i| f32::from_bits(i.wrapping_mul(2_654_435_761)))
         .collect();
-    assert_eq!(checksum_f32(&values), "e95474f423de87316fd007b2eb42bfa1dbbc13016eed90e41a7b85fae0d4c4ad");
-    assert_eq!(checksum_f32(&[]), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    assert_eq!(
+        checksum_f32(&values),
+        "e95474f423de87316fd007b2eb42bfa1dbbc13016eed90e41a7b85fae0d4c4ad"
+    );
+    assert_eq!(
+        checksum_f32(&[]),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
 
     // Site routing is phase/layer/stage exact
     let spec = test_spec();
     let e = new_experiment(&spec, 0);
-    assert!(e.uses_activation_site(ActivationStage::AfterAttention, Some(0), ExecutionPhase::Prefill));
-    assert!(!e.uses_activation_site(ActivationStage::AfterAttention, Some(1), ExecutionPhase::Prefill));
-    assert!(!e.uses_activation_site(ActivationStage::AfterAttention, Some(0), ExecutionPhase::Decode));
+    assert!(e.uses_activation_site(
+        ActivationStage::AfterAttention,
+        Some(0),
+        ExecutionPhase::Prefill
+    ));
+    assert!(!e.uses_activation_site(
+        ActivationStage::AfterAttention,
+        Some(1),
+        ExecutionPhase::Prefill
+    ));
+    assert!(!e.uses_activation_site(
+        ActivationStage::AfterAttention,
+        Some(0),
+        ExecutionPhase::Decode
+    ));
     assert!(e.uses_activation_site(ActivationStage::AfterMlp, Some(1), ExecutionPhase::Prefill));
     assert!(!e.uses_activation_site(ActivationStage::BeforeLogits, None, ExecutionPhase::Prefill));
-    assert!((0..2).all(|l| !e.uses_activation_site(ActivationStage::BeforeOProj, Some(l), ExecutionPhase::Prefill)));
+    assert!((0..2).all(|l| !e.uses_activation_site(
+        ActivationStage::BeforeOProj,
+        Some(l),
+        ExecutionPhase::Prefill
+    )));
 
     let hspec = heads_spec(&format!(
         "[[captures]]\nid = \"all\"\nsite = \"attention-heads\"\nlayers = [1]\n{HEADS_TOKENS}"
     ))
     .unwrap();
     let he = new_experiment(&hspec, 0);
-    assert!(he.uses_activation_site(ActivationStage::BeforeOProj, Some(1), ExecutionPhase::Prefill));
-    assert!(!he.uses_activation_site(ActivationStage::BeforeOProj, Some(0), ExecutionPhase::Prefill));
-    assert!(!he.uses_activation_site(ActivationStage::AfterAttention, Some(1), ExecutionPhase::Prefill));
+    assert!(he.uses_activation_site(
+        ActivationStage::BeforeOProj,
+        Some(1),
+        ExecutionPhase::Prefill
+    ));
+    assert!(!he.uses_activation_site(
+        ActivationStage::BeforeOProj,
+        Some(0),
+        ExecutionPhase::Prefill
+    ));
+    assert!(!he.uses_activation_site(
+        ActivationStage::AfterAttention,
+        Some(1),
+        ExecutionPhase::Prefill
+    ));
 
     // Fire before before_prefill is a harmless noop; before_prefill resolves per input
     let mut e1 = new_experiment(&spec, 0);
     let ctx = exec_ctx(model_ctx(), ExecutionPhase::Prefill, 0, 3);
     let mut v = vec![1.0f32; 4];
-    e1.after_attention(&LayerContext::new(ctx, 0), &mut TensorAccess::new(1, 4, &mut v)).unwrap();
+    e1.after_attention(
+        &LayerContext::new(ctx, 0),
+        &mut TensorAccess::new(1, 4, &mut v),
+    )
+    .unwrap();
     assert!(e1.result.is_none());
 
     e1.before_prefill(&ctx).unwrap();
-    assert_eq!((e1.captures.len(), e1.interventions.len(), e1.prompt_len), (2, 3, 3));
+    assert_eq!(
+        (e1.captures.len(), e1.interventions.len(), e1.prompt_len),
+        (2, 3, 3)
+    );
     assert!(e1.site_has_captures(SemanticHookSite::AttentionOutput, 0));
     assert!(!e1.site_has_captures(SemanticHookSite::AttentionOutput, 1));
     assert!(e1.site_has_interventions(SemanticHookSite::MlpOutput, 1));
@@ -194,7 +244,11 @@ fn checksum_routing_and_before_prefill() {
 fn head_site_captures_interventions_and_validation() {
     // FinalNormOutput & Logits capture before intervention across all storage modes
     for site in [SemanticHookSite::FinalNormOutput, SemanticHookSite::Logits] {
-        for storage in [CaptureStorage::SelectedRows, CaptureStorage::FullTensor, CaptureStorage::SummaryOnly] {
+        for storage in [
+            CaptureStorage::SelectedRows,
+            CaptureStorage::FullTensor,
+            CaptureStorage::SummaryOnly,
+        ] {
             let mut spec = test_spec();
             spec.captures.truncate(1);
             spec.captures[0].site = site;
@@ -207,7 +261,8 @@ fn head_site_captures_interventions_and_validation() {
             let ctx = exec_ctx(model_ctx(), ExecutionPhase::Prefill, 0, 3);
             e.before_prefill(&ctx).unwrap();
             let mut vals = vec![2.0f32; 4];
-            e.fire_site(&ctx, 0, site, &mut TensorAccess::new(1, 4, &mut vals)).unwrap();
+            e.fire_site(&ctx, 0, site, &mut TensorAccess::new(1, 4, &mut vals))
+                .unwrap();
             assert_eq!(vals, vec![0.0; 4]);
             let r = e.result.as_ref().unwrap();
             if storage == CaptureStorage::SummaryOnly {
@@ -339,7 +394,11 @@ kind = "prompt-final"
     )
     .unwrap();
     let mut vals = vec![1.0f32; 12];
-    assert!(fire_heads(&wide, &mut vals).err().unwrap().message().contains("target has 2 columns"));
+    assert!(fire_heads(&wide, &mut vals)
+        .err()
+        .unwrap()
+        .message()
+        .contains("target has 2 columns"));
     assert_eq!(vals, vec![1.0; 12]);
 
     let oob = heads_spec(&format!(
@@ -347,10 +406,14 @@ kind = "prompt-final"
     ))
     .unwrap();
     let mut e = new_experiment(&oob, 0);
-    assert!(e.before_prefill(&exec_ctx(model_ctx(), ExecutionPhase::Prefill, 0, 3)).is_err());
+    assert!(e
+        .before_prefill(&exec_ctx(model_ctx(), ExecutionPhase::Prefill, 0, 3))
+        .is_err());
 
     let cap = |site: &str, h: &str| {
-        heads_spec(&format!("[[captures]]\nid = \"c\"\nsite = \"{site}\"\nlayers = [0]\n{h}\n{HEADS_TOKENS}"))
+        heads_spec(&format!(
+            "[[captures]]\nid = \"c\"\nsite = \"{site}\"\nlayers = [0]\n{h}\n{HEADS_TOKENS}"
+        ))
     };
     assert!(cap("attention-heads", "heads = [0, 1]").is_ok());
     assert!(cap("attention-output", "heads = [0]").is_err());
@@ -369,22 +432,38 @@ fn prefill_captures_and_basic_interventions() {
     e.before_prefill(&ctx).unwrap();
     let mut v = vec![1.0f32; 12];
     v[8..12].copy_from_slice(&[10.0, 20.0, 30.0, 40.0]);
-    e.after_attention(&LayerContext::new(ctx, 0), &mut TensorAccess::new(3, 4, &mut v)).unwrap();
+    e.after_attention(
+        &LayerContext::new(ctx, 0),
+        &mut TensorAccess::new(3, 4, &mut v),
+    )
+    .unwrap();
     assert_eq!(&v[8..12], &[7.0, 8.0, 9.0, 10.0]);
     let cap = &e.result.as_ref().unwrap().captures[0];
-    assert_eq!((cap.positions.as_slice(), cap.rows.as_slice()), (&[2][..], &[10.0, 20.0, 30.0, 40.0][..]));
+    assert_eq!(
+        (cap.positions.as_slice(), cap.rows.as_slice()),
+        (&[2][..], &[10.0, 20.0, 30.0, 40.0][..])
+    );
 
     let mut bad = new_experiment(&spec, 0);
     bad.before_prefill(&ctx).unwrap();
     let mut bv = vec![1.0f32; 6];
-    assert!(bad.after_attention(&LayerContext::new(ctx, 0), &mut TensorAccess::new(3, 2, &mut bv)).is_err());
+    assert!(bad
+        .after_attention(
+            &LayerContext::new(ctx, 0),
+            &mut TensorAccess::new(3, 2, &mut bv)
+        )
+        .is_err());
 
     // Summary-only capture + zero intervention
     let mut ez = new_experiment(&spec, 0);
     ez.before_prefill(&ctx).unwrap();
     let mut vz = vec![5.0f32; 12];
     vz[8..12].copy_from_slice(&[1.0, 2.0, 3.0, 4.0]);
-    ez.after_mlp(&LayerContext::new(ctx, 1), &mut TensorAccess::new(3, 4, &mut vz)).unwrap();
+    ez.after_mlp(
+        &LayerContext::new(ctx, 1),
+        &mut TensorAccess::new(3, 4, &mut vz),
+    )
+    .unwrap();
     assert_eq!(&vz[8..12], &[0.0; 4]);
     assert_eq!(&vz[..8], &[5.0; 8]);
     let s = &ez.result.as_ref().unwrap().summaries[0];
@@ -397,7 +476,11 @@ fn prefill_captures_and_basic_interventions() {
     let mut es = new_experiment(&scale_spec, 0);
     es.before_prefill(&ctx).unwrap();
     let mut vs = vec![4.0f32; 12];
-    es.after_mlp(&LayerContext::new(ctx, 1), &mut TensorAccess::new(3, 4, &mut vs)).unwrap();
+    es.after_mlp(
+        &LayerContext::new(ctx, 1),
+        &mut TensorAccess::new(3, 4, &mut vs),
+    )
+    .unwrap();
     assert_eq!(&vs[8..12], &[2.0; 4]);
 
     // Replace followed by restore-original restores pre-intervention snapshot
@@ -411,7 +494,11 @@ fn prefill_captures_and_basic_interventions() {
     er.before_prefill(&ctx).unwrap();
     let mut vr = vec![3.0f32; 12];
     vr[8..12].copy_from_slice(&[1.0; 4]);
-    er.after_attention(&LayerContext::new(ctx, 0), &mut TensorAccess::new(3, 4, &mut vr)).unwrap();
+    er.after_attention(
+        &LayerContext::new(ctx, 0),
+        &mut TensorAccess::new(3, 4, &mut vr),
+    )
+    .unwrap();
     assert_eq!(&vr[8..12], &[1.0; 4]);
 }
 
@@ -422,7 +509,8 @@ fn current_run_sources_layer_match_and_broadcast() {
     for has_target in [false, true] {
         let mut spec = test_spec();
         spec.captures.truncate(1);
-        spec.captures[0].layers = LayerSelector::List(if has_target { vec![0, 1] } else { vec![0] });
+        spec.captures[0].layers =
+            LayerSelector::List(if has_target { vec![0, 1] } else { vec![0] });
         spec.interventions.retain(|i| i.id == "iv-replace");
         spec.interventions[0].layers = LayerSelector::List(vec![1]);
         spec.interventions[0].source = Some(InterventionSource::CaptureFromCurrentRun {
@@ -431,9 +519,16 @@ fn current_run_sources_layer_match_and_broadcast() {
         let mut e = new_experiment(&spec, 0);
         e.before_prefill(&ctx).unwrap();
         let mut l0 = vec![1.0; 12];
-        e.after_attention(&LayerContext::new(ctx, 0), &mut TensorAccess::new(3, 4, &mut l0)).unwrap();
+        e.after_attention(
+            &LayerContext::new(ctx, 0),
+            &mut TensorAccess::new(3, 4, &mut l0),
+        )
+        .unwrap();
         let mut l1 = vec![2.0; 12];
-        let out = e.after_attention(&LayerContext::new(ctx, 1), &mut TensorAccess::new(3, 4, &mut l1));
+        let out = e.after_attention(
+            &LayerContext::new(ctx, 1),
+            &mut TensorAccess::new(3, 4, &mut l1),
+        );
         assert_eq!(out.is_ok(), has_target);
         assert_eq!(l1, vec![2.0; 12]);
     }
@@ -455,18 +550,35 @@ fn current_run_sources_layer_match_and_broadcast() {
         let mut eb = new_experiment(&bad, 0);
         eb.before_prefill(&ctx).unwrap();
         let mut vb = vec![1.0f32; 12];
-        assert!(eb.after_attention(&LayerContext::new(ctx, 0), &mut TensorAccess::new(3, 4, &mut vb)).is_err());
+        assert!(eb
+            .after_attention(
+                &LayerContext::new(ctx, 0),
+                &mut TensorAccess::new(3, 4, &mut vb)
+            )
+            .is_err());
         assert_eq!(vb, vec![1.0; 12]);
 
         for broadcast in [false, true] {
             let mut spec = bad.clone();
-            spec.captures[0].storage = if broadcast { CaptureStorage::SelectedRows } else { CaptureStorage::FullTensor };
+            spec.captures[0].storage = if broadcast {
+                CaptureStorage::SelectedRows
+            } else {
+                CaptureStorage::FullTensor
+            };
             let mut e = new_experiment(&spec, 0);
             e.before_prefill(&ctx).unwrap();
-            e.interventions[0].static_record.as_mut().unwrap().selected_indices = vec![0, 1, 2];
+            e.interventions[0]
+                .static_record
+                .as_mut()
+                .unwrap()
+                .selected_indices = vec![0, 1, 2];
             let orig: Vec<f32> = (1..=12).map(|x| x as f32).collect();
             let mut v = orig.clone();
-            e.after_attention(&LayerContext::new(ctx, 0), &mut TensorAccess::new(3, 4, &mut v)).unwrap();
+            e.after_attention(
+                &LayerContext::new(ctx, 0),
+                &mut TensorAccess::new(3, 4, &mut v),
+            )
+            .unwrap();
             for i in 0..12 {
                 let src = if broadcast { orig[8 + i % 4] } else { orig[i] };
                 let exp = match op {
@@ -483,7 +595,9 @@ fn current_run_sources_layer_match_and_broadcast() {
 
 #[test]
 fn cross_bundle_sources_enforce_layer_identity_and_integrity() {
-    use crate::v05::testutil::{temp_root, write_test_bundle, FIXTURE_MODEL_SHA, FIXTURE_TOKENIZER_SHA};
+    use crate::v05::testutil::{
+        temp_root, write_test_bundle, FIXTURE_MODEL_SHA, FIXTURE_TOKENIZER_SHA,
+    };
 
     let mut iv = test_spec().interventions.remove(2);
     iv.site = SemanticHookSite::ResidualPostMlp;
@@ -495,7 +609,9 @@ fn cross_bundle_sources_enforce_layer_identity_and_integrity() {
         layer: 0,
         semantic_hash: None,
     };
-    assert!(load_bundle_source(&iv, &bad_layer, "m", "t", 2).unwrap_err().contains("target layers"));
+    assert!(load_bundle_source(&iv, &bad_layer, "m", "t", 2)
+        .unwrap_err()
+        .contains("target layers"));
 
     let root = temp_root("source-compat");
     let rows = vec![1.0, 2.0, 3.0, 4.0];
@@ -508,20 +624,28 @@ fn cross_bundle_sources_enforce_layer_identity_and_integrity() {
         layer: 0,
         semantic_hash: None,
     };
-    let valid = load_bundle_source(&iv, &source, FIXTURE_MODEL_SHA, FIXTURE_TOKENIZER_SHA, 2).unwrap();
-    assert_eq!((valid.rows, valid.columns, valid.warnings.len()), (rows, 4, 1));
+    let valid =
+        load_bundle_source(&iv, &source, FIXTURE_MODEL_SHA, FIXTURE_TOKENIZER_SHA, 2).unwrap();
+    assert_eq!(
+        (valid.rows, valid.columns, valid.warnings.len()),
+        (rows, 4, 1)
+    );
     assert!(load_bundle_source(&iv, &source, "other-m", FIXTURE_TOKENIZER_SHA, 2).is_err());
     assert!(load_bundle_source(&iv, &source, FIXTURE_MODEL_SHA, "other-t", 2).is_err());
 
-    let actual_hash = crate::v05::verify::load_bundle_for_source(&root).unwrap().semantic_hash;
+    let actual_hash = crate::v05::verify::load_bundle_for_source(&root)
+        .unwrap()
+        .semantic_hash;
     let mut pinned = source.clone();
     if let InterventionSource::CaptureFromBundle { semantic_hash, .. } = &mut pinned {
         *semantic_hash = Some(actual_hash);
     }
-    assert!(load_bundle_source(&iv, &pinned, FIXTURE_MODEL_SHA, FIXTURE_TOKENIZER_SHA, 2)
-        .unwrap()
-        .warnings
-        .is_empty());
+    assert!(
+        load_bundle_source(&iv, &pinned, FIXTURE_MODEL_SHA, FIXTURE_TOKENIZER_SHA, 2)
+            .unwrap()
+            .warnings
+            .is_empty()
+    );
     if let InterventionSource::CaptureFromBundle { semantic_hash, .. } = &mut pinned {
         *semantic_hash = Some("0".repeat(64));
     }
@@ -558,10 +682,18 @@ fn generated_step_decode_capture_and_intervention() {
     let mut e = new_experiment(&spec, 0);
     e.before_prefill(&prefill).unwrap();
     let mut pv = vec![2.0f32; 12];
-    e.after_mlp(&LayerContext::new(prefill, 1), &mut TensorAccess::new(3, 4, &mut pv)).unwrap();
+    e.after_mlp(
+        &LayerContext::new(prefill, 1),
+        &mut TensorAccess::new(3, 4, &mut pv),
+    )
+    .unwrap();
     assert_eq!(pv, vec![2.0; 12]);
     let mut dv = vec![2.0f32; 4];
-    e.after_mlp(&LayerContext::new(exec_ctx(model_ctx(), ExecutionPhase::Decode, 3, 1), 1), &mut TensorAccess::new(1, 4, &mut dv)).unwrap();
+    e.after_mlp(
+        &LayerContext::new(exec_ctx(model_ctx(), ExecutionPhase::Decode, 3, 1), 1),
+        &mut TensorAccess::new(1, 4, &mut dv),
+    )
+    .unwrap();
     assert_eq!(dv, vec![0.0; 4]);
     assert_eq!(e.result.as_ref().unwrap().events[0].positions, vec![3]);
 
@@ -577,11 +709,23 @@ fn generated_step_decode_capture_and_intervention() {
     let mut ce = new_experiment(&cspec, 0);
     ce.before_prefill(&prefill).unwrap();
     let mut cv = vec![9.0f32; 12];
-    ce.after_mlp(&LayerContext::new(prefill, 0), &mut TensorAccess::new(3, 4, &mut cv)).unwrap();
+    ce.after_mlp(
+        &LayerContext::new(prefill, 0),
+        &mut TensorAccess::new(3, 4, &mut cv),
+    )
+    .unwrap();
     assert!(ce.result.as_ref().unwrap().captures.is_empty());
     let mut dv = vec![9.0f32; 4];
-    ce.after_mlp(&LayerContext::new(exec_ctx(model_ctx(), ExecutionPhase::Decode, 3, 1), 0), &mut TensorAccess::new(1, 4, &mut dv)).unwrap();
-    ce.after_mlp(&LayerContext::new(exec_ctx(model_ctx(), ExecutionPhase::Decode, 4, 1), 0), &mut TensorAccess::new(1, 4, &mut dv)).unwrap();
+    ce.after_mlp(
+        &LayerContext::new(exec_ctx(model_ctx(), ExecutionPhase::Decode, 3, 1), 0),
+        &mut TensorAccess::new(1, 4, &mut dv),
+    )
+    .unwrap();
+    ce.after_mlp(
+        &LayerContext::new(exec_ctx(model_ctx(), ExecutionPhase::Decode, 4, 1), 0),
+        &mut TensorAccess::new(1, 4, &mut dv),
+    )
+    .unwrap();
     assert_eq!(ce.result.as_ref().unwrap().captures.len(), 1);
     ce.finalize_generated(&[7, 8]).unwrap();
     let rec = ce
@@ -633,9 +777,21 @@ fn into_result_merges_and_assembles() {
     let mut e2 = new_experiment(&spec, 0);
     e2.before_prefill(&ctx).unwrap();
     let mut v = vec![1.0f32; 12];
-    e2.after_attention(&LayerContext::new(ctx, 0), &mut TensorAccess::new(3, 4, &mut v)).unwrap();
+    e2.after_attention(
+        &LayerContext::new(ctx, 0),
+        &mut TensorAccess::new(3, 4, &mut v),
+    )
+    .unwrap();
     e2.finalize_generated(&[5]).unwrap();
     e2.set_generated_text("hello".into());
     let r = e2.into_result().unwrap();
-    assert_eq!((r.input.id.as_str(), r.generated_text.as_str(), r.captures.len(), r.events.len()), ("i1", "hello", 1, 1));
+    assert_eq!(
+        (
+            r.input.id.as_str(),
+            r.generated_text.as_str(),
+            r.captures.len(),
+            r.events.len()
+        ),
+        ("i1", "hello", 1, 1)
+    );
 }
