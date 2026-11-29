@@ -160,7 +160,7 @@ pub struct Llama<B: Backend> {
     rope_frequency_factors: Option<Vec<f32>>,
 }
 
-#[cfg(all(test, feature = "metal"))]
+#[cfg(all(test, target_os = "macos", feature = "metal"))]
 impl Llama<CpuBackend> {
     pub(crate) fn from_test_parts(
         embed_tokens: LlamaEmbedding<CpuBackend>,

@@ -62,6 +62,8 @@ pub mod llama;
 pub mod loader;
 #[cfg(all(target_os = "macos", feature = "metal"))]
 pub mod metal;
+#[cfg(any(feature = "cpp-kernels", feature = "metal"))]
+use ember_cpp as _;
 pub mod model;
 pub mod packed_cache;
 pub mod plan;
