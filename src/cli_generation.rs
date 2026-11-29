@@ -165,6 +165,198 @@ where
     Ok(())
 }
 
+#[cfg(all(target_os = "macos", feature = "metal"))]
+pub(crate) fn run_single_prompt_metal(
+    backend: &CpuBackend,
+    model: &ember::llama::Llama<CpuBackend>,
+    tokenizer: &ember::tokenizer::EmberTokenizer,
+    args: &Args,
+    cancel: Option<&CancelToken>,
+) -> anyhow::Result<()> {
+    let all_tokens = tokenizer
+        .encode(&args.prompt)
+        .context("failed to tokenize prompt")?;
+    if all_tokens.is_empty() {
+        anyhow::bail!("cannot generate from a prompt that produces no token IDs");
+    }
+    let model_vocab_size = model.vocab_size(backend);
+    validate_token_ids_for_model(&all_tokens, model_vocab_size, "prompt")?;
+    log::info!("prompt has {} tokens", all_tokens.len());
+
+    let prompt_len = all_tokens.len();
+    let max_seq_len = ensure_sequence_fits(
+        prompt_len,
+        args.max_tokens,
+        effective_context_limit(backend, model, args),
+    )?;
+    if cancelled_by(cancel) {
+        log::info!("generation cancelled before prefill");
+        return Err(anyhow::Error::new(Cancelled));
+    }
+
+    let mut session = ember::metal::MetalLlamaSession::try_new(model, max_seq_len)
+        .map_err(anyhow::Error::msg)?;
+    log::info!("metal backend active: {}", session.device_name());
+
+    let greedy = args.temperature == 0.0;
+    let mut rng = match args.seed {
+        Some(seed) => SeededRng::Std(Box::new(rand::rngs::StdRng::seed_from_u64(seed))),
+        None => SeededRng::Thread(rand::thread_rng()),
+    };
+    let mut logits = if greedy {
+        Vec::new()
+    } else {
+        vec![0.0f32; model_vocab_size]
+    };
+
+    let prefill_start = args.benchmark.then(Instant::now);
+    let mut pending_greedy: Option<(u32, f32)> = if greedy {
+        let (tok, logit) = session
+            .forward_greedy(&all_tokens, 0)
+            .map_err(anyhow::Error::msg)?;
+        if !logit.is_finite() {
+            anyhow::bail!("Metal prefill returned non-finite logit {logit} for token {tok}");
+        }
+        Some((tok, logit))
+    } else {
+        session
+            .forward_last_logits_into(&all_tokens, 0, &mut logits)
+            .map_err(anyhow::Error::msg)?;
+        if let Some((index, value)) = logits.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+            anyhow::bail!("Metal prefill logits contain non-finite value {value} at index {index}");
+        }
+        None
+    };
+    let prefill_elapsed = prefill_start.map(|s| s.elapsed());
+
+    let decode_start = args.benchmark.then(Instant::now);
+    let mut generated = Vec::with_capacity(args.max_tokens);
+    let mut decode_evaluations = 0usize;
+    let eos_ids = tokenizer.eos_token_ids();
+
+    if greedy {
+        if let Some((tok0, _logit0)) = pending_greedy.take() {
+            let mut next_token = validate_generated_token(tokenizer, tok0 as usize, model_vocab_size)?;
+            if !eos_ids.contains(&next_token) && args.max_tokens > 0 {
+                generated.push(next_token);
+                const GREEDY_CHUNK: usize = 8;
+                let mut chunk_tokens = [0u32; GREEDY_CHUNK];
+                let mut chunk_logits = [0.0f32; GREEDY_CHUNK];
+                let mut hit_eos = false;
+
+                while generated.len() < args.max_tokens && !hit_eos {
+                    if cancelled_by(cancel) {
+                        log::info!(
+                            "generation cancelled after {} generated tokens",
+                            generated.len()
+                        );
+                        return Err(anyhow::Error::new(Cancelled));
+                    }
+                    let remaining = args.max_tokens - generated.len();
+                    let chunk = remaining.min(GREEDY_CHUNK);
+                    let pos = prompt_len + decode_evaluations;
+                    session
+                        .decode_greedy_steps(
+                            next_token,
+                            pos,
+                            &mut chunk_tokens[..chunk],
+                            &mut chunk_logits[..chunk],
+                        )
+                        .map_err(anyhow::Error::msg)?;
+                    decode_evaluations += chunk;
+                    for i in 0..chunk {
+                        let tok = validate_generated_token(
+                            tokenizer,
+                            chunk_tokens[i] as usize,
+                            model_vocab_size,
+                        )?;
+                        if !chunk_logits[i].is_finite() {
+                            anyhow::bail!(
+                                "Metal decode returned non-finite logit {} for token {tok}",
+                                chunk_logits[i]
+                            );
+                        }
+                        if eos_ids.contains(&tok) {
+                            log::info!("eos token reached after {} generated tokens", generated.len());
+                            hit_eos = true;
+                            break;
+                        }
+                        generated.push(tok);
+                        next_token = tok;
+                    }
+                }
+            }
+        }
+    } else {
+        for step in 0..args.max_tokens {
+            if cancelled_by(cancel) {
+                log::info!(
+                    "generation cancelled after {} generated tokens",
+                    generated.len()
+                );
+                return Err(anyhow::Error::new(Cancelled));
+            }
+
+            let next_token_usize =
+                sample_token(&logits, args.temperature, args.top_k, args.top_p, &mut rng);
+            let next_token = validate_generated_token(tokenizer, next_token_usize, model_vocab_size)?;
+            if eos_ids.contains(&next_token) {
+                log::info!("eos token reached after {} generated tokens", step);
+                break;
+            }
+            generated.push(next_token);
+
+            if !has_next_decode_evaluation(step, args.max_tokens) {
+                break;
+            }
+
+            session
+                .forward_last_logits_into(&[next_token], prompt_len + step, &mut logits)
+                .map_err(anyhow::Error::msg)?;
+            if let Some((index, value)) = logits.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+                anyhow::bail!(
+                    "Metal decode logits contain non-finite value {value} at index {index}"
+                );
+            }
+            decode_evaluations += 1;
+        }
+    }
+
+    let output = tokenizer.decode(&generated)?;
+    if let (Some(prefill_elapsed), Some(decode_start)) = (prefill_elapsed, decode_start) {
+        let decode_elapsed = decode_start.elapsed();
+        let prefill_seconds = prefill_elapsed.as_secs_f64();
+        let decode_seconds = decode_elapsed.as_secs_f64();
+        eprintln!("--- benchmark (metal: {}) ---", session.device_name());
+        eprintln!(
+            "prefill: {} tokens in {:.3}ms -> {:.3} tok/s",
+            prompt_len,
+            prefill_seconds * 1000.0,
+            prompt_len as f64 / prefill_seconds
+        );
+        eprintln!(
+            "decode:  {} evals in {:.3}ms -> {:.3} eval/s",
+            decode_evaluations,
+            decode_seconds * 1000.0,
+            decode_evaluations as f64 / decode_seconds
+        );
+    }
+
+    println!("{}", output);
+    Ok(())
+}
+
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+pub(crate) fn run_single_prompt_metal(
+    _backend: &CpuBackend,
+    _model: &ember::llama::Llama<CpuBackend>,
+    _tokenizer: &ember::tokenizer::EmberTokenizer,
+    _args: &Args,
+    _cancel: Option<&CancelToken>,
+) -> anyhow::Result<()> {
+    anyhow::bail!("--metal requires macOS and building ember with --features metal")
+}
+
 /// run a curated demo showcasing the project.
 ///
 /// uses greedy sampling (temperature 0) for deterministic, repeatable output -

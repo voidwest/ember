@@ -152,6 +152,16 @@ impl HalfWeight {
         matches!(self.data, HalfData::Mapped { .. })
     }
 
+    /// Underlying file-mapping `(base_ptr, mmap_len, byte_offset)` when backed
+    /// by a GGUF `Mmap`, enabling zero-copy Metal GPU buffer views.
+    #[inline]
+    pub fn mmap_backing(&self) -> Option<(*const u8, usize, usize)> {
+        match &self.data {
+            HalfData::Mapped { mmap, range } => Some((mmap.as_ptr(), mmap.len(), range.start)),
+            HalfData::Owned(_) => None,
+        }
+    }
+
     /// The raw 16-bit values, GGUF order.
     pub fn bits(&self) -> &[u16] {
         match &self.data {

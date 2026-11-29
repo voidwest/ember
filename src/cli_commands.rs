@@ -1142,6 +1142,17 @@ pub(crate) fn run_bench_decode_command(
                 &residency,
                 packed_cache.as_ref(),
             );
+            if command.metal {
+                return bench_decode_llama_metal(
+                    &backend,
+                    &model,
+                    command,
+                    &architecture,
+                    k_strategy,
+                    &execution_inventory,
+                    &load_report,
+                );
+            }
             bench_decode_model(
                 &backend,
                 &model,
@@ -1817,6 +1828,291 @@ where
     }
     println!("{}", serde_json::to_string_pretty(&output)?);
     Ok(())
+}
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+fn bench_decode_llama_metal(
+    backend: &CpuBackend,
+    model: &ember::llama::Llama<CpuBackend>,
+    command: &BenchDecodeCommand,
+    architecture: &str,
+    k_strategy: ember::quant_k::KStrategy,
+    execution_inventory: &ember::artifact::ExecutionInventory,
+    load_report: &serde_json::Value,
+) -> anyhow::Result<()> {
+    use ember::model::ForwardModel;
+    use ember::sampler::argmax_token;
+
+    let model_vocab_size = model.vocab_size(backend);
+    if command.token_id as usize >= model_vocab_size {
+        anyhow::bail!(
+            "benchmark token ID {} is outside model vocabulary size {model_vocab_size}",
+            command.token_id
+        );
+    }
+    if command.prompt_tokens == 0 {
+        anyhow::bail!("--prompt-tokens must be greater than 0");
+    }
+    let required_context = command
+        .tokens
+        .checked_add(command.prompt_tokens)
+        .context("decode benchmark context length overflowed")?;
+    let model_limit = model.max_seq_len(backend);
+    let context_limit = command.max_seq_len.unwrap_or(model_limit).min(model_limit);
+    if required_context > context_limit {
+        anyhow::bail!(
+            "decode benchmark needs context {}, but model limit is {}",
+            required_context,
+            context_limit
+        );
+    }
+
+    let prompt: Vec<u32> = (0..command.prompt_tokens)
+        .map(|index| {
+            let offset = (index as u64 * 7919) % model_vocab_size as u64;
+            ((command.token_id as u64 + offset) % model_vocab_size as u64) as u32
+        })
+        .collect();
+
+    let mut session = ember::metal::MetalLlamaSession::try_new(model, required_context)
+        .map_err(anyhow::Error::msg)?;
+    let device_name = session.device_name();
+    let mut logits = vec![0.0f32; model_vocab_size];
+
+    let run_once = |session: &mut ember::metal::MetalLlamaSession<'_>,
+                        logits: &mut [f32]|
+     -> anyhow::Result<(u64, u64, u64)> {
+        let prefill_start = Instant::now();
+        if command.metal_greedy {
+            let (tok, logit) = session
+                .forward_greedy(&prompt, 0)
+                .map_err(anyhow::Error::msg)?;
+            if !logit.is_finite() {
+                anyhow::bail!("Metal prefill returned non-finite logit {logit} for token {tok}");
+            }
+            std::hint::black_box((tok, logit));
+        } else {
+            session
+                .forward_last_logits_into(&prompt, 0, logits)
+                .map_err(anyhow::Error::msg)?;
+            if let Some((index, value)) = logits.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+                anyhow::bail!(
+                    "Metal prefill logits contain non-finite value {value} at index {index}"
+                );
+            }
+        }
+        let prefill_ns = prefill_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+
+        let start = Instant::now();
+        let mut first_token_ns = 0u64;
+        if command.metal_greedy && command.tokens > 0 {
+            let first_start = Instant::now();
+            let (mut cur_tok, first_logit) = session
+                .forward_greedy(&[command.token_id], command.prompt_tokens)
+                .map_err(anyhow::Error::msg)?;
+            first_token_ns = first_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            if !first_logit.is_finite() {
+                anyhow::bail!(
+                    "Metal decode returned non-finite logit {first_logit} for token {cur_tok}"
+                );
+            }
+            std::hint::black_box((cur_tok, first_logit));
+
+            const GREEDY_CHUNK: usize = 16;
+            let mut chunk_tokens = [0u32; GREEDY_CHUNK];
+            let mut chunk_logits = [0.0f32; GREEDY_CHUNK];
+            let mut done = 1usize;
+            while done < command.tokens {
+                let chunk = (command.tokens - done).min(GREEDY_CHUNK);
+                session
+                    .decode_greedy_steps(
+                        cur_tok,
+                        command.prompt_tokens + done,
+                        &mut chunk_tokens[..chunk],
+                        &mut chunk_logits[..chunk],
+                    )
+                    .map_err(anyhow::Error::msg)?;
+                cur_tok = chunk_tokens[chunk - 1];
+                std::hint::black_box((&chunk_tokens[..chunk], &chunk_logits[..chunk]));
+                done += chunk;
+            }
+        } else {
+            for position in 0..command.tokens {
+                let first_start = (position == 0).then(Instant::now);
+                session
+                    .forward_last_logits_into(
+                        &[command.token_id],
+                        position + command.prompt_tokens,
+                        logits,
+                    )
+                    .map_err(anyhow::Error::msg)?;
+                std::hint::black_box(&*logits);
+                if let Some(first_start) = first_start {
+                    first_token_ns = first_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                }
+            }
+        }
+        let elapsed_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        if !command.metal_greedy
+            && let Some((index, value)) = logits.iter().enumerate().find(|(_, v)| !v.is_finite())
+        {
+            anyhow::bail!("Metal decode logits contain non-finite value {value} at index {index}");
+        }
+        Ok((elapsed_ns.max(1), prefill_ns.max(1), first_token_ns))
+    };
+
+    for _ in 0..command.warmups {
+        run_once(&mut session, &mut logits)?;
+    }
+
+    let mut samples_ns = Vec::with_capacity(command.repetitions);
+    let mut prefill_ns_samples = Vec::with_capacity(command.repetitions);
+    let mut first_token_ns_samples = Vec::with_capacity(command.repetitions);
+    for _ in 0..command.repetitions {
+        let (decode_ns, prefill_ns, first_token_ns) = run_once(&mut session, &mut logits)?;
+        samples_ns.push(decode_ns);
+        prefill_ns_samples.push(prefill_ns);
+        first_token_ns_samples.push(first_token_ns);
+    }
+
+    let median_u64 = |values: &mut Vec<u64>| -> u64 {
+        values.sort_unstable();
+        values[values.len() / 2]
+    };
+    let prefill_ns = median_u64(&mut prefill_ns_samples);
+    let first_token_ns = median_u64(&mut first_token_ns_samples);
+    let mut sorted = samples_ns.clone();
+    sorted.sort_unstable();
+    let median_ns = sorted[sorted.len() / 2];
+    let samples_ts = samples_ns
+        .iter()
+        .map(|duration| command.tokens as f64 * 1_000_000_000.0 / *duration as f64)
+        .collect::<Vec<_>>();
+    let median_ts = command.tokens as f64 * 1_000_000_000.0 / median_ns as f64;
+
+    let cpu_parity = if command.metal_verify {
+        let metrics = |cpu: &[f32], gpu: &[f32]| -> serde_json::Value {
+            let mut max_abs = 0.0f32;
+            let mut dot = 0.0f64;
+            let mut n_cpu = 0.0f64;
+            let mut n_gpu = 0.0f64;
+            for (&a, &b) in cpu.iter().zip(gpu.iter()) {
+                max_abs = max_abs.max((a - b).abs());
+                dot += f64::from(a) * f64::from(b);
+                n_cpu += f64::from(a) * f64::from(a);
+                n_gpu += f64::from(b) * f64::from(b);
+            }
+            let cos = dot / (n_cpu.sqrt() * n_gpu.sqrt()).max(1e-30);
+            let cpu_tok = argmax_token(cpu);
+            let gpu_tok = argmax_token(gpu);
+            serde_json::json!({
+                "greedy_match": cpu_tok == gpu_tok,
+                "cpu_top1_token": cpu_tok,
+                "metal_top1_token": gpu_tok,
+                "max_abs_diff": max_abs,
+                "cosine_similarity": cos,
+            })
+        };
+
+        let mut cpu_cache = model.create_cache(backend, required_context);
+        let cpu_pre = model.forward_last_logits_with_cache(backend, &prompt, &mut cpu_cache, 0)?;
+        let mut gpu_pre = vec![0.0f32; model_vocab_size];
+        session
+            .forward_last_logits_into(&prompt, 0, &mut gpu_pre)
+            .map_err(anyhow::Error::msg)?;
+        let (gpu_pre_greedy_tok, _gpu_pre_greedy_logit) = session
+            .forward_greedy(&prompt, 0)
+            .map_err(anyhow::Error::msg)?;
+        let mut prefill_cmp = metrics(backend.data(&cpu_pre), &gpu_pre);
+        if let Some(obj) = prefill_cmp.as_object_mut() {
+            obj.insert(
+                "metal_greedy_top1_token".to_string(),
+                serde_json::json!(gpu_pre_greedy_tok),
+            );
+            obj.insert(
+                "gpu_argmax_matches_logits".to_string(),
+                serde_json::json!(gpu_pre_greedy_tok as usize == argmax_token(&gpu_pre)),
+            );
+        }
+
+        let mut cpu_dec = cpu_pre;
+        model.forward_last_logits_with_cache_reusing(
+            backend,
+            &[command.token_id],
+            &mut cpu_cache,
+            command.prompt_tokens,
+            &mut cpu_dec,
+        )?;
+        let mut gpu_dec = vec![0.0f32; model_vocab_size];
+        session
+            .forward_last_logits_into(&[command.token_id], command.prompt_tokens, &mut gpu_dec)
+            .map_err(anyhow::Error::msg)?;
+        let (gpu_dec_greedy_tok, _gpu_dec_greedy_logit) = session
+            .forward_greedy(&[command.token_id], command.prompt_tokens)
+            .map_err(anyhow::Error::msg)?;
+        let mut decode_cmp = metrics(backend.data(&cpu_dec), &gpu_dec);
+        if let Some(obj) = decode_cmp.as_object_mut() {
+            obj.insert(
+                "metal_greedy_top1_token".to_string(),
+                serde_json::json!(gpu_dec_greedy_tok),
+            );
+            obj.insert(
+                "gpu_argmax_matches_logits".to_string(),
+                serde_json::json!(gpu_dec_greedy_tok as usize == argmax_token(&gpu_dec)),
+            );
+        }
+
+        Some(serde_json::json!({
+            "prefill": prefill_cmp,
+            "decode_step_0": decode_cmp,
+        }))
+    } else {
+        None
+    };
+
+    let output = serde_json::json!({
+        "schema_version": 1,
+        "benchmark": "decode",
+        "backend": "metal",
+        "metal_device": device_name,
+        "metal_greedy": command.metal_greedy,
+        "model": command.model,
+        "model_file_size_bytes": fs::metadata(&command.model).ok().map(|metadata| metadata.len()),
+        "architecture": architecture,
+        "git_commit": git_commit(),
+        "k_strategy": k_strategy.name(),
+        "k_tensor_count": execution_inventory.summary.tensor_count,
+        "k_fallback_count": execution_inventory.summary.fallback_count,
+        "tokens": command.tokens,
+        "warmups": command.warmups,
+        "repetitions": command.repetitions,
+        "token_id": command.token_id,
+        "prefill_ns": prefill_ns,
+        "prompt_tokens": command.prompt_tokens,
+        "prefill_tokens_per_second": command.prompt_tokens as f64 * 1_000_000_000.0 / prefill_ns.max(1) as f64,
+        "first_token_ns": first_token_ns,
+        "load_report": load_report,
+        "median_ns": median_ns,
+        "median_tokens_per_second": median_ts,
+        "samples_ns": samples_ns,
+        "samples_tokens_per_second": samples_ts,
+        "cpu_parity": cpu_parity,
+    });
+    println!("{}", serde_json::to_string_pretty(&output)?);
+    Ok(())
+}
+
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn bench_decode_llama_metal(
+    _backend: &CpuBackend,
+    _model: &ember::llama::Llama<CpuBackend>,
+    _command: &BenchDecodeCommand,
+    _architecture: &str,
+    _k_strategy: ember::quant_k::KStrategy,
+    _execution_inventory: &ember::artifact::ExecutionInventory,
+    _load_report: &serde_json::Value,
+) -> anyhow::Result<()> {
+    anyhow::bail!("--metal requires macOS and a build with `--features metal`")
 }
 
 #[cfg(test)]

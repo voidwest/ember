@@ -29,6 +29,7 @@ unsafe fn signed_dot(acc: int32x4_t, x: int8x16_t, w: int8x16_t) -> int32x4_t {
     result
 }
 
+#[cfg(not(feature = "cpp-kernels"))]
 #[inline]
 #[target_feature(enable = "neon,dotprod,fp16")]
 unsafe fn q8_tile<const N: usize>(x: &[u8], data: &[u8], blocks: usize, dst: &mut [f32]) {
@@ -89,17 +90,30 @@ pub unsafe fn matmul_q8_0_decode_dotprod(x: &[u8], data: &[u8], blocks: usize, o
     // give `x` one encoded row and `data` a row for every output, and each
     // tile receives the data suffix starting at its first row.
     unsafe {
-        let full_rows = out.len() / 2 * 2;
-        for (tile, dst) in out[..full_rows].chunks_exact_mut(2).enumerate() {
-            q8_tile::<2>(x, &data[tile * 2 * blocks * Q8_0_TYPE_SIZE..], blocks, dst);
-        }
-        for (row, dst) in out[full_rows..].chunks_mut(1).enumerate() {
-            q8_tile::<1>(
-                x,
-                &data[(full_rows + row) * blocks * Q8_0_TYPE_SIZE..],
+        #[cfg(feature = "cpp-kernels")]
+        {
+            ember_cpp::q8_decode_rows(
+                x.as_ptr(),
+                data.as_ptr(),
                 blocks,
-                dst,
+                out.len(),
+                out.as_mut_ptr(),
             );
+        }
+        #[cfg(not(feature = "cpp-kernels"))]
+        {
+            let full_rows = out.len() / 2 * 2;
+            for (tile, dst) in out[..full_rows].chunks_exact_mut(2).enumerate() {
+                q8_tile::<2>(x, &data[tile * 2 * blocks * Q8_0_TYPE_SIZE..], blocks, dst);
+            }
+            for (row, dst) in out[full_rows..].chunks_mut(1).enumerate() {
+                q8_tile::<1>(
+                    x,
+                    &data[(full_rows + row) * blocks * Q8_0_TYPE_SIZE..],
+                    blocks,
+                    dst,
+                );
+            }
         }
     }
 }
@@ -349,22 +363,38 @@ pub unsafe fn matmul_q8_0_interleaved_dotprod(
     // `start..start + out.len()` lie inside the weight; a four-row tile is
     // only issued when its first row is stripe-aligned.
     unsafe {
-        let mut done = 0;
-        while done < out.len() && !(start + done).is_multiple_of(4) {
-            q8_interleaved_tile::<1>(x, w, start + done, &mut out[done..done + 1]);
-            done += 1;
+        #[cfg(feature = "cpp-kernels")]
+        {
+            ember_cpp::q8_decode_interleaved(
+                x.as_ptr(),
+                w.quants().as_ptr(),
+                w.scales().as_ptr(),
+                w.blocks_per_row,
+                start,
+                out.len(),
+                out.as_mut_ptr(),
+            );
         }
-        while done + 4 <= out.len() {
-            q8_interleaved_tile::<4>(x, w, start + done, &mut out[done..done + 4]);
-            done += 4;
-        }
-        while done < out.len() {
-            q8_interleaved_tile::<1>(x, w, start + done, &mut out[done..done + 1]);
-            done += 1;
+        #[cfg(not(feature = "cpp-kernels"))]
+        {
+            let mut done = 0;
+            while done < out.len() && !(start + done).is_multiple_of(4) {
+                q8_interleaved_tile::<1>(x, w, start + done, &mut out[done..done + 1]);
+                done += 1;
+            }
+            while done + 4 <= out.len() {
+                q8_interleaved_tile::<4>(x, w, start + done, &mut out[done..done + 4]);
+                done += 4;
+            }
+            while done < out.len() {
+                q8_interleaved_tile::<1>(x, w, start + done, &mut out[done..done + 1]);
+                done += 1;
+            }
         }
     }
 }
 
+#[cfg(not(feature = "cpp-kernels"))]
 #[inline]
 #[target_feature(enable = "neon,dotprod,fp16")]
 unsafe fn q8_interleaved_tile<const N: usize>(

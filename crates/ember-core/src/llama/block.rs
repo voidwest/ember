@@ -209,7 +209,7 @@ pub struct LlamaBlock<B: Backend> {
     /// swiglu feed-forward network
     pub(crate) mlp: LlamaMlp<B>,
     /// epsilon for rms normalization (from model config)
-    pub(super) norm_eps: f32,
+    pub(crate) norm_eps: f32,
 }
 
 impl<B: Backend> LlamaBlock<B> {

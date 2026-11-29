@@ -1899,6 +1899,7 @@ name = "ember-core"
 version = "1.0.0"
 dependencies = [
  "anyhow",
+ "ember-cpp",
  "half",
  "libm",
  "log",
@@ -1912,6 +1913,13 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 1.0.69",
  "tokenizers",
+]
+
+[[package]]
+name = "ember-cpp"
+version = "1.0.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

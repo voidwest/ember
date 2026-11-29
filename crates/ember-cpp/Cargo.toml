@@ -1,0 +1,17 @@
+[package]
+name = "ember-cpp"
+version.workspace = true
+edition = "2024"
+rust-version = "1.92"
+license = "MIT"
+description = "Surgical C++20 SIMD and Metal GPU kernels for ember-core"
+publish = false
+
+[features]
+metal = []
+
+[build-dependencies]
+cc = "1"
+
+[lints]
+workspace = true

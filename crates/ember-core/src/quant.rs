@@ -64,6 +64,16 @@ const PARALLEL_Q8_0_QUANTIZE_CHUNK_BLOCKS: usize = 256;
 pub(crate) fn quantize_q8_0_blocks(src: &[f32], dst: &mut [u8]) {
     assert!(src.len().is_multiple_of(Q8_0_BLOCK_SIZE));
     assert_eq!(dst.len(), src.len() / Q8_0_BLOCK_SIZE * Q8_0_TYPE_SIZE);
+    #[cfg(all(target_arch = "aarch64", feature = "cpp-kernels"))]
+    if std::arch::is_aarch64_feature_detected!("fp16") {
+        let blocks = src.len() / Q8_0_BLOCK_SIZE;
+        // SAFETY: `fp16` (and baseline NEON) checked above; the asserts above
+        // guarantee `src` holds `blocks * 32` floats and `dst` holds `blocks * 34` bytes.
+        unsafe {
+            ember_cpp::quantize_q8_0_blocks(src.as_ptr(), blocks, dst.as_mut_ptr());
+        }
+        return;
+    }
     for (values, block) in src
         .chunks_exact(Q8_0_BLOCK_SIZE)
         .zip(dst.chunks_exact_mut(Q8_0_TYPE_SIZE))
@@ -230,6 +240,18 @@ impl QuantizedWeight {
     #[inline]
     pub fn data(&self) -> &[u8] {
         self.data.as_slice()
+    }
+
+    /// Backing mmap `(base_ptr, total_mmap_len, byte_offset)` when this weight
+    /// is file-mapped, enabling zero-copy GPU buffer registration on unified-
+    /// memory devices.
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    #[inline]
+    pub(crate) fn mmap_backing(&self) -> Option<(*const u8, usize, usize)> {
+        match &self.data {
+            QuantizedData::Mapped { mmap, range } => Some((mmap.as_ptr(), mmap.len(), range.start)),
+            QuantizedData::Owned(_) => None,
+        }
     }
 
     /// Mutable access to the packed bytes for owned weights (fault-injection

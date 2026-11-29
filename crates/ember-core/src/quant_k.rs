@@ -665,6 +665,16 @@ impl KQuantWeight {
         self.data.as_slice()
     }
 
+    /// Underlying file-mapping `(base_ptr, mmap_len, byte_offset)` when backed
+    /// by a GGUF `Mmap`, enabling zero-copy Metal GPU buffer views.
+    #[inline]
+    pub fn mmap_backing(&self) -> Option<(*const u8, usize, usize)> {
+        match &self.data {
+            QuantizedData::Mapped { mmap, range } => Some((mmap.as_ptr(), mmap.len(), range.start)),
+            QuantizedData::Owned(_) => None,
+        }
+    }
+
     /// Mutable access to the packed bytes for owned weights (fault-injection
     /// harnesses, integrity tooling). Returns `None` for file-mapped weights.
     pub fn data_mut(&mut self) -> Option<&mut [u8]> {

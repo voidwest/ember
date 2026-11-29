@@ -15,14 +15,21 @@
 //! with the blocks visited in ascending order, starting from `0.0`, using
 //! separate multiplies and adds (no fused multiply-add).
 
-use crate::quant::{Q8_0_BLOCK_SIZE, Q8_0_TYPE_SIZE};
+#[cfg(any(test, not(feature = "cpp-kernels")))]
+use crate::quant::Q8_0_BLOCK_SIZE;
+use crate::quant::Q8_0_TYPE_SIZE;
+#[cfg(any(test, not(feature = "cpp-kernels")))]
 use half::f16;
 use rayon::prelude::*;
 use std::cell::RefCell;
 
+#[cfg(feature = "cpp-kernels")]
+pub(crate) use ember_cpp::Q8x4Block;
+
 /// Four activation rows of one Q8_0 block, interleaved in 4-byte groups:
 /// `quants[16 * i + 4 * r + k]` is byte `4 * i + k` of row `r`'s block, and
 /// `scales[r]` is row `r`'s f16 block scale widened (exactly) to f32.
+#[cfg(not(feature = "cpp-kernels"))]
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
 pub(crate) struct Q8x4Block {
@@ -30,6 +37,7 @@ pub(crate) struct Q8x4Block {
     scales: [f32; 4],
 }
 
+#[cfg(not(feature = "cpp-kernels"))]
 impl Q8x4Block {
     const ZERO: Self = Self {
         quants: [0; 4 * Q8_0_BLOCK_SIZE],
@@ -46,6 +54,7 @@ thread_local! {
 /// Output columns per register tile.
 const TILE_COLS: usize = 4;
 /// Row groups (of four rows) per register tile.
+#[cfg(not(feature = "cpp-kernels"))]
 const TILE_GROUPS: usize = 2;
 /// Row groups per parallel task.
 const TASK_GROUPS: usize = 16;
@@ -58,6 +67,23 @@ fn pack_rows(x: &[u8], rows: usize, blocks: usize, packed: &mut Vec<Q8x4Block>) 
     packed.clear();
     packed.resize(groups * blocks, Q8x4Block::ZERO);
     let pack_group = |(group, dst): (usize, &mut [Q8x4Block])| {
+        #[cfg(feature = "cpp-kernels")]
+        {
+            let first_row = group * 4;
+            let valid_rows = (rows - first_row).min(4);
+            // SAFETY: `matmul` checked `supported()` (fp16+neon) and
+            // `x.len() == rows * row_bytes`, so `first_row..first_row + valid_rows`
+            // is in bounds and `dst` holds `blocks` entries.
+            unsafe {
+                ember_cpp::q8_gemm_pack_group(
+                    x[first_row * row_bytes..].as_ptr(),
+                    valid_rows,
+                    blocks,
+                    dst.as_mut_ptr(),
+                );
+            }
+        }
+        #[cfg(not(feature = "cpp-kernels"))]
         for r in 0..4 {
             let row = group * 4 + r;
             if row >= rows {
@@ -163,6 +189,20 @@ fn run(
         // rows `4*g0..min(4*g1, rows)` × columns `c0..c1`, disjoint from every
         // other task, and all indices are within the validated shapes.
         unsafe {
+            #[cfg(feature = "cpp-kernels")]
+            ember_cpp::q8_gemm_task(
+                packed.as_ptr(),
+                rows,
+                data.as_ptr(),
+                out_features,
+                blocks,
+                g0,
+                g1,
+                c0,
+                c1,
+                out_ptr.get(),
+            );
+            #[cfg(not(feature = "cpp-kernels"))]
             neon::task(
                 packed,
                 rows,
@@ -183,6 +223,7 @@ fn run(
     }
 }
 
+#[cfg(not(feature = "cpp-kernels"))]
 mod neon {
     use super::*;
     use std::arch::aarch64::*;

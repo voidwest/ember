@@ -112,6 +112,14 @@ threads both runtimes lose speed and scatter on this laptop under ordinary
 desktop load, so those numbers are left out. Run `ember bench-decode` and
 `llama-bench -ngl 0` on your own machine before relying on a ratio.
 
+Optional native accelerators (`--features cpp-kernels` for bit-identical C++20
+ARM64 NEON/dotprod CPU kernels and `--features metal` for an Apple Silicon
+zero-copy Metal GPU engine covering Llama/Qwen2.5/Qwen3 across Q8_0, Q4_K, Q6_K,
+F16, and BF16—reaching **114.5 tok/s** decode / **1,497 tok/s** prefill on
+Llama-3.2-1B Q8_0 and **100.6 tok/s** decode / **1,204 tok/s** prefill on 1B
+Q4_K_M) are documented in
+[docs/cpp-and-metal-acceleration.md](docs/cpp-and-metal-acceleration.md).
+
 ## the experiment console
 
 Ember ships a native desktop console (`ember gui`) for running the same kind of
@@ -155,6 +163,7 @@ for the completed eight-ID diagnostic and its limits.
 - [Support matrix](docs/support.md), [cancellation contract](docs/cancellation.md), and [agent trace schema](docs/trace-schema.md)
 - [Model coverage](docs/models.md) and [numerical validation status](docs/validation.md)
 - [Architecture](docs/architecture.md), [decode contract](docs/v04-execution-contract.md), and [research contract](docs/v05-research-contract.md)
+- [ARM CPU kernels](docs/arm-kernels.md) and [C++20 & Metal GPU acceleration](docs/cpp-and-metal-acceleration.md)
 - [Probing workflows](docs/research.md) and [dataset schemas](docs/dataset_pipeline.md)
 - [Compatibility policy](docs/api-stability.md) and [release history](CHANGELOG.md)
 

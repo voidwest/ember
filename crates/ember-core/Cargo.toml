@@ -32,6 +32,7 @@ serde = { version = "1", features = ["derive"] }
 # the same when this crate is built on its own.
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
+ember-cpp = { path = "../ember-cpp", version = "1.0.0", optional = true }
 
 [target.'cfg(target_arch = "aarch64")'.dependencies]
 sha2 = { version = "0.10", features = ["asm-aarch64"] }
@@ -45,6 +46,11 @@ rustix = { version = "1.1.4", features = ["fs"] }
 # through `ember`'s dev-dependency, so normal builds, the Python wheel and the
 # fuzz targets never contain them.
 testkit = []
+# Surgical C++20 SIMD kernels compiled via `crates/ember-cpp` with
+# `-ffp-contract=off` to preserve bit-identity with the Rust/scalar oracles.
+cpp-kernels = ["dep:ember-cpp"]
+# Apple Silicon Metal GPU execution backend (Objective-C++ + MSL shaders).
+metal = ["dep:ember-cpp", "ember-cpp/metal"]
 
 [lints]
 workspace = true

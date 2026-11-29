@@ -45,6 +45,8 @@ pub use ember_core::{
     backend, cancel, gemma4, half_weight, kv_cache, llama, loader, model, packed_cache, plan,
     quant, quant_k, runtime_schedule, sampler, support, tensor, tokenizer, trace,
 };
+#[cfg(all(target_os = "macos", feature = "metal"))]
+pub use ember_core::metal;
 
 pub mod agent;
 #[doc(hidden)]

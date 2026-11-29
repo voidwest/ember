@@ -60,6 +60,8 @@ pub mod k_quant_matmul;
 pub mod kv_cache;
 pub mod llama;
 pub mod loader;
+#[cfg(all(target_os = "macos", feature = "metal"))]
+pub mod metal;
 pub mod model;
 pub mod packed_cache;
 pub mod plan;

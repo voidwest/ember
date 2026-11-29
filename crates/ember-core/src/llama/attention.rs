@@ -35,20 +35,20 @@ pub struct LlamaAttention<B: Backend> {
     /// dimension per head
     head_dim: usize,
     /// RoPE pairing convention used by this architecture.
-    pub(super) rope_layout: RopeLayout,
+    pub(crate) rope_layout: RopeLayout,
     /// Q/K RMSNorm placement relative to RoPE.
-    pub(super) qk_norm_order: QkNormOrder,
+    pub(crate) qk_norm_order: QkNormOrder,
     /// precomputed rope cos table, shape [max_seq_len, head_dim]
-    rope_cos: Arc<B::Tensor>,
+    pub(crate) rope_cos: Arc<B::Tensor>,
     /// precomputed rope sin table, shape [max_seq_len, head_dim]
-    rope_sin: Arc<B::Tensor>,
+    pub(crate) rope_sin: Arc<B::Tensor>,
     /// optional qk normalization weight (qwen3): applied to q after rope, shape [head_dim]
     pub(crate) q_norm: Option<B::Tensor>,
     /// optional qk normalization weight (qwen3): applied to k after rope, shape [head_dim]
     pub(crate) k_norm: Option<B::Tensor>,
     /// RMSNorm epsilon for the Q/K norms: the model's parsed `norm_eps`
     /// when loaded from GGUF (see [`LlamaAttention::with_qk_norm_eps`]).
-    pub(super) qk_norm_eps: f32,
+    pub(crate) qk_norm_eps: f32,
 }
 
 impl<B: Backend> LlamaAttention<B> {

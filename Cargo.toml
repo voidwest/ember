@@ -1,8 +1,8 @@
 [workspace]
 # Optional PyO3 layer; never built by root cargo commands (default-members)
 # and never required for the CLI/headless install path.
-members = ["crates/ember-core", "bindings/python"]
-default-members = [".", "crates/ember-core"]
+members = ["crates/ember-core", "crates/ember-cpp", "bindings/python"]
+default-members = [".", "crates/ember-core", "crates/ember-cpp"]
 # Standalone nested projects that predate this workspace and must keep their
 # own toolchains/lockfiles (fuzz is a cargo-fuzz project on a pinned nightly;
 # the others are frozen artifacts). Without this they resolve the root
@@ -91,6 +91,8 @@ gui = ["dep:gpui-kit"]
 # Opt-in headless UI interaction tests; ordinary headless builds stay lightweight.
 gui-tests = ["gui", "gpui-kit/test-support"]
 audio = ["dep:cpal"]
+cpp-kernels = ["ember-core/cpp-kernels"]
+metal = ["ember-core/metal"]
 
 # Cross-crate inlining for the CLI binary without full fat-LTO build cost.
 # (codegen-units stays at the default; measure 1-unit builds on a cool

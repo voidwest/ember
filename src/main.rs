@@ -45,7 +45,8 @@ use cli_commands::{
 };
 use cli_generation::{
     bail_dump_layers_unsupported, demo_mode, dump_last_logits, dump_layers_gemma4,
-    interactive_mode, run_single_prompt, run_single_prompt_with_experiment,
+    interactive_mode, run_single_prompt, run_single_prompt_metal,
+    run_single_prompt_with_experiment,
 };
 use cli_probe::{run_probe_jobs, TensorDumpConfig};
 
@@ -317,6 +318,24 @@ pub(crate) struct Args {
     /// fusion phase)
     #[arg(long, default_value = "planned")]
     execution: String,
+
+    /// run Llama/Qwen generation on Apple Silicon Metal GPU (Q8_0/Q4_K/Q6_K/F16/BF16; requires `--features metal`)
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "demo",
+            "interactive",
+            "dump_logits",
+            "dump_layers",
+            "probe",
+            "trace",
+            "zero_layer_output",
+            "activation_stats",
+            "capture_activations",
+            "activation_patch"
+        ]
+    )]
+    metal: bool,
 }
 
 #[derive(Subcommand)]
@@ -445,6 +464,18 @@ pub(crate) struct BenchDecodeCommand {
     /// reference | planned-fused; planned is the default)
     #[arg(long, default_value = "planned")]
     execution: String,
+
+    /// run Llama/Qwen prefill and decode on Apple Silicon Metal GPU (Q8_0/Q4_K/Q6_K/F16/BF16; requires `--features metal`)
+    #[arg(long)]
+    metal: bool,
+
+    /// when paired with --metal, compare Metal prefill and decode logits against CPU
+    #[arg(long)]
+    metal_verify: bool,
+
+    /// when paired with --metal, compute greedy argmax on the GPU instead of copying full logits
+    #[arg(long, requires = "metal")]
+    metal_greedy: bool,
 }
 
 #[derive(ClapArgs)]
@@ -1057,6 +1088,8 @@ fn run_args(mut args: Args) -> anyhow::Result<()> {
                     tokenizer_path,
                     &run_metadata,
                 )?;
+            } else if args.metal {
+                anyhow::bail!("--metal is currently supported for llama/qwen3 models only");
             } else {
                 run_single_prompt(&backend, &model, &tokenizer, &args, Some(&cancel))?;
             }
@@ -1149,6 +1182,8 @@ fn run_args(mut args: Args) -> anyhow::Result<()> {
                     runner,
                     Some(&cancel),
                 )?;
+            } else if args.metal {
+                run_single_prompt_metal(&backend, &model, &tokenizer, &args, Some(&cancel))?;
             } else {
                 run_single_prompt(&backend, &model, &tokenizer, &args, Some(&cancel))?;
             }
@@ -1234,6 +1269,8 @@ fn run_args(mut args: Args) -> anyhow::Result<()> {
                     runner,
                     Some(&cancel),
                 )?;
+            } else if args.metal {
+                anyhow::bail!("--metal is currently supported for llama/qwen3 models only");
             } else {
                 run_single_prompt(&backend, &model, &tokenizer, &args, Some(&cancel))?;
             }

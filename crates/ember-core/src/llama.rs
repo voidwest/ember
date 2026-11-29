@@ -160,6 +160,35 @@ pub struct Llama<B: Backend> {
     rope_frequency_factors: Option<Vec<f32>>,
 }
 
+#[cfg(test)]
+impl Llama<CpuBackend> {
+    pub(crate) fn from_test_parts(
+        embed_tokens: LlamaEmbedding<CpuBackend>,
+        blocks: Vec<LlamaBlock<CpuBackend>>,
+        norm: CpuTensor,
+        head: Linear<CpuBackend>,
+        config: LlamaConfig,
+    ) -> Self {
+        Self {
+            embed_tokens,
+            blocks,
+            norm,
+            head,
+            config,
+            fast_decode_inter_dim: None,
+            plan_cache: OnceLock::new(),
+            plan_provenance: RefCell::new((None, None, None)),
+            k_decisions: BTreeMap::new(),
+            head_tied: false,
+            execution_mode: RefCell::new(ExecutionMode::Reference),
+            decode_state: RefCell::new(None),
+            packing_ns: 0,
+            packing_interleaved_ns: 0,
+            rope_frequency_factors: None,
+        }
+    }
+}
+
 /// Existing Llama projection groups that can receive the packed Q8_0 decode
 /// representation. The tied embedding and LM head are deliberately excluded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
