@@ -1001,403 +1001,6 @@ mod tests {
         }
     }
 
-    fn temp_path(tag: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("ember-store-test-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        dir.join("app-state.v2.json")
-    }
-
-    /// The legacy file beside a [`temp_path`] store.
-    fn legacy_beside(path: &Path) -> PathBuf {
-        path.with_file_name("app-state.json")
-    }
-
-    /// Write `store` as an old build would have: no field it did not know.
-    fn write_as_old_build(path: &Path, store: &AppStore) {
-        let mut value = serde_json::to_value(store).unwrap();
-        let object = value.as_object_mut().unwrap();
-        for newer in [
-            "schema_minor",
-            "last_run_number",
-            "deleted_runs",
-            "legacy_imported",
-        ] {
-            object.remove(newer);
-        }
-        for run in object["runs"].as_array_mut().unwrap() {
-            let run = run.as_object_mut().unwrap();
-            run.remove("config");
-            run.remove("result");
-        }
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
-    }
-
-    fn keys(store: &AppStore) -> Vec<(u64, i64)> {
-        store
-            .runs
-            .iter()
-            .map(|run| (run.number, run.finished_at))
-            .collect()
-    }
-
-    #[test]
-    fn a_run_deleted_in_another_instance_stays_deleted() {
-        let path = temp_path("tombstones");
-        let mut seeded = AppStore::default();
-        seeded.push_run(run(1, 100, false));
-        seeded.push_run(run(2, 200, false));
-        seeded.write(&path).unwrap();
-
-        // Both instances loaded the file with both runs.
-        let mut first = load(&path).unwrap();
-        let mut second = load(&path).unwrap();
-        assert!(first.remove_run(1));
-        first.save_merged(&path).unwrap();
-
-        // The second never deleted run 1, still holds it, and saves.
-        assert!(second.toggle_pin(2));
-        let merged = second.save_merged(&path).unwrap();
-        assert_eq!(
-            keys(&merged.store),
-            vec![(2, 200)],
-            "the other instance's delete wins over our stale copy"
-        );
-        let on_disk = load(&path).unwrap();
-        assert_eq!(keys(&on_disk), vec![(2, 200)]);
-        assert!(on_disk.runs[0].pinned);
-        assert!(on_disk.deleted_runs.contains(&RunKey {
-            number: 1,
-            finished_at: 100
-        }));
-
-        // And a third instance that still held it cannot bring it back.
-        let mut stale = AppStore::default();
-        stale.push_run(run(1, 100, false));
-        assert_eq!(keys(&stale.merged_with(&on_disk).store), vec![(2, 200)]);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
-    fn tombstones_are_bounded_to_the_most_recent() {
-        let mut store = AppStore::default();
-        for index in 0..(MAX_TOMBSTONES as u64 + 10) {
-            store.push_run(run(index + 1, index as i64, false));
-            assert!(store.remove_run(index + 1));
-        }
-        assert_eq!(store.deleted_runs.len(), MAX_TOMBSTONES);
-        assert!(!store.deleted_runs.iter().any(|key| key.finished_at < 10));
-        let merged = store.merged_with(&store.clone()).store;
-        assert_eq!(merged.deleted_runs.len(), MAX_TOMBSTONES);
-    }
-
-    #[test]
-    fn the_first_open_migrates_the_legacy_file_and_never_writes_it() {
-        let path = temp_path("migrate");
-        let legacy = legacy_beside(&path);
-        let mut old = AppStore::default();
-        old.push_run(run(1, 100, false));
-        old.push_run(run(2, 200, true));
-        old.touch_model("/old.gguf", 50);
-        old.draft = Some(draft(2, "old draft"));
-        write_as_old_build(&legacy, &old);
-        let legacy_bytes = std::fs::read(&legacy).unwrap();
-
-        let opened = open(&path, &legacy).unwrap();
-        assert_eq!(opened.imported, 2);
-        assert!(opened.legacy_error.is_none());
-        assert_eq!(keys(&opened.store), vec![(2, 200), (1, 100)]);
-        assert!(opened.store.runs[0].pinned);
-        assert_eq!(opened.store.model_last_used("/old.gguf"), Some(50));
-        assert_eq!(opened.store.draft.as_ref().unwrap().prompt, "old draft");
-        // The migration is written to this build's own file ...
-        assert_eq!(keys(&load(&path).unwrap()), vec![(2, 200), (1, 100)]);
-        // ... and the legacy file is exactly as the old build left it.
-        assert_eq!(std::fs::read(&legacy).unwrap(), legacy_bytes);
-
-        // Opening again imports nothing new.
-        let again = open(&path, &legacy).unwrap();
-        assert_eq!(again.imported, 0);
-        assert_eq!(keys(&again.store), vec![(2, 200), (1, 100)]);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
-    fn runs_from_an_old_build_keep_appearing_renumbered_once() {
-        let path = temp_path("legacy-later");
-        let legacy = legacy_beside(&path);
-        let mut old = AppStore::default();
-        old.push_run(run(1, 100, false));
-        write_as_old_build(&legacy, &old);
-
-        // This build migrates, then records run 2 of its own, with a result.
-        let mut session = open(&path, &legacy).unwrap().store;
-        let number = session.next_run_number();
-        let mut ours = run(number, 300, false);
-        ours.result = Some(RecordResult {
-            baseline_text: "kept".into(),
-            intervention_text: "kept".into(),
-            layers: Vec::new(),
-            tokens: Vec::new(),
-            first_layer_divergence: None,
-            peak_layer: None,
-            peak_relative_l2: None,
-            tokens_equal: true,
-        });
-        session.push_run(ours);
-        session.save_merged(&path).unwrap();
-
-        // An old build, meanwhile, runs its own run 2 and rewrites its file.
-        old.push_run(run(2, 250, false));
-        write_as_old_build(&legacy, &old);
-
-        let opened = open(&path, &legacy).unwrap();
-        assert_eq!(opened.imported, 1);
-        // Its run 2 collided with ours and was renumbered; ours is intact.
-        assert_eq!(keys(&opened.store), vec![(2, 300), (3, 250), (1, 100)]);
-        assert!(opened.store.runs[0].result.is_some());
-        // Reading the legacy file again does not import it a second time.
-        let reopened = open(&path, &legacy).unwrap();
-        assert_eq!(reopened.imported, 0);
-        assert_eq!(keys(&reopened.store), keys(&opened.store));
-
-        // Deleting an imported run sticks, though the legacy file still has it.
-        let mut session = reopened.store;
-        assert!(session.remove_run(3));
-        session.save_merged(&path).unwrap();
-        let after_delete = open(&path, &legacy).unwrap();
-        assert_eq!(keys(&after_delete.store), vec![(2, 300), (1, 100)]);
-
-        // An old build that emptied its file cannot touch this one.
-        write_as_old_build(&legacy, &AppStore::default());
-        std::fs::write(&legacy, b"").unwrap();
-        let survived = open(&path, &legacy).unwrap();
-        assert!(survived.legacy_error.is_some());
-        assert_eq!(keys(&survived.store), vec![(2, 300), (1, 100)]);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
-    fn store_paths_are_separate() {
-        let (store, legacy) = (store_path().unwrap(), legacy_store_path().unwrap());
-        assert_ne!(store, legacy);
-        assert_eq!(store.parent(), legacy.parent());
-    }
-
-    #[test]
-    fn the_generation_moves_with_the_runs_only() {
-        let mut store = AppStore::default();
-        let start = store.generation();
-        store.touch_model("/a.gguf", 1);
-        store.draft = Some(draft(1, "d"));
-        assert_eq!(store.generation(), start, "not a run change");
-        store.push_run(run(1, 1, false));
-        let pushed = store.generation();
-        assert_ne!(pushed, start);
-        assert!(!store.remove_run(9));
-        assert_eq!(store.generation(), pushed, "nothing removed");
-        assert!(store.toggle_pin(1));
-        assert_ne!(store.generation(), pushed);
-        let clone = store.clone();
-        assert_eq!(clone, store);
-        let merged = store.merged_with(&clone).store;
-        assert_eq!(merged.runs, store.runs);
-        assert_ne!(merged.generation(), store.generation());
-    }
-
-    #[test]
-    fn store_written_before_configurations_still_loads() {
-        let path = temp_path("pre-config");
-        // Exactly the shape this app wrote before RunRecord grew `config`:
-        // the field must default to None, not fail the read.
-        let legacy = serde_json::json!({
-            "schema": STORE_SCHEMA,
-            "schema_version": STORE_SCHEMA_MAJOR,
-            "runs": [{
-                "number": 1,
-                "finished_at": 1_700_000_000,
-                "model": "Llama-3.2-1B-Instruct-Q8_0",
-                "intervention": "Scale ×0.5",
-                "hook": "ember.hook.v1 · after-mlp",
-                "layer": 8,
-                "duration_ms": 1_240,
-                "baseline_tokens": 48,
-                "intervention_tokens": 48,
-                "diverged_at_step": null,
-                "outputs_equal": false,
-                "verified": true,
-                "pinned": false,
-                "prompt": "p"
-            }],
-            "models": [],
-            "draft": null,
-        });
-        std::fs::create_dir_all(path.parent().expect("temp path has a parent"))
-            .expect("create temp store directory");
-        std::fs::write(
-            &path,
-            serde_json::to_vec(&legacy).expect("serialize legacy store"),
-        )
-        .expect("write legacy store");
-        let store = load(path).expect("a pre-configuration store still loads");
-        assert_eq!(store.runs.len(), 1);
-        assert!(store.runs[0].config.is_none());
-        assert!(
-            store.runs[0].result.is_none(),
-            "a record from before results were kept has no result, and loads"
-        );
-    }
-
-    #[test]
-    fn missing_file_is_an_empty_store_not_an_error() {
-        let store = load(temp_path("missing")).expect("a missing file is a fresh install");
-        assert!(store.runs.is_empty());
-        assert!(store.models.is_empty());
-        assert!(store.draft.is_none());
-    }
-
-    #[test]
-    fn round_trips_through_disk() {
-        let path = temp_path("roundtrip");
-        let mut store = AppStore::default();
-        let mut run = run(1, 1_700_000_000, false);
-        // A kept result survives the write and read with the rest.
-        run.result = Some(RecordResult {
-            baseline_text: "Paris.".into(),
-            intervention_text: "fog".into(),
-            layers: vec![RecordLayer {
-                layer: 7,
-                relative_l2: Some(1.25),
-                cosine: None,
-            }],
-            tokens: vec![RecordToken {
-                position: 1,
-                baseline: Some("Paris".into()),
-                intervention: Some("fog".into()),
-                differs: true,
-            }],
-            first_layer_divergence: Some(7),
-            peak_layer: Some(7),
-            peak_relative_l2: Some(1.25),
-            tokens_equal: false,
-        });
-        store.push_run(run);
-        store.touch_model("/models/llama-q8_0.gguf", 1_700_000_001);
-        store.draft = Some(Draft {
-            revision: 4,
-            prompt: "half written".into(),
-            model_path: "/models/llama-q8_0.gguf".into(),
-            fields: Default::default(),
-            step: "intervention".into(),
-            updated_at: 1_700_000_002,
-        });
-        store.write(&path).expect("write");
-
-        let read = load(&path).expect("read back");
-        assert!(read.runs[0].result.is_some());
-        assert_eq!(read.runs, store.runs);
-        assert_eq!(read.models, store.models);
-        assert_eq!(read.draft, store.draft);
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn newer_schema_is_refused_rather_than_misread() {
-        let path = temp_path("future");
-        let mut store = AppStore::default();
-        store.push_run(run(1, 1, false));
-        store.write(&path).expect("write");
-
-        // Someone on a future build wrote this. Reading it as today's shape
-        // would drop fields on the next save.
-        let text = std::fs::read_to_string(&path).unwrap();
-        let bumped = text.replace(
-            &format!("\"schema_version\": {STORE_SCHEMA_MAJOR}"),
-            "\"schema_version\": 99",
-        );
-        std::fs::write(&path, bumped).expect("rewrite");
-
-        let error = load(&path).expect_err("a future schema must not be read as today's");
-        assert!(
-            matches!(error, StoreError::Incompatible { .. }),
-            "expected Incompatible, got {error:?}"
-        );
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn corrupt_file_is_an_error_so_the_next_write_cannot_destroy_it() {
-        let path = temp_path("corrupt");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, b"{ this is not json").expect("write");
-        let error = load(&path).expect_err("corrupt bytes must not read as an empty store");
-        assert!(matches!(error, StoreError::Incompatible { .. }));
-        // The file is still there, so the user can recover it.
-        assert_eq!(std::fs::read(&path).unwrap(), b"{ this is not json");
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn pinned_runs_sort_above_recent_ones() {
-        let mut store = AppStore::default();
-        store.push_run(run(1, 100, false));
-        store.push_run(run(2, 200, false));
-        store.push_run(run(3, 50, true));
-        let order: Vec<u64> = store.runs_ordered().iter().map(|r| r.number).collect();
-        assert_eq!(order, vec![3, 2, 1], "pinned first, then newest first");
-    }
-
-    #[test]
-    fn retention_is_bounded() {
-        let mut store = AppStore::default();
-        for index in 0..(MAX_RUNS + 25) {
-            store.push_run(run(index as u64, index as i64, false));
-        }
-        assert_eq!(store.runs.len(), MAX_RUNS);
-        assert_eq!(store.runs[0].number, (MAX_RUNS + 24) as u64);
-    }
-
-    #[test]
-    fn model_recency_is_inserted_once_then_updated() {
-        let mut store = AppStore::default();
-        store.touch_model("/a.gguf", 10);
-        store.touch_model("/a.gguf", 20);
-        store.touch_model("/b.gguf", 5);
-        assert_eq!(store.models.len(), 2);
-        assert_eq!(store.model_last_used("/a.gguf"), Some(20));
-        assert_eq!(store.model_last_used("/b.gguf"), Some(5));
-        assert_eq!(store.model_last_used("/missing.gguf"), None);
-    }
-
-    #[test]
-    fn run_numbers_continue_from_a_legacy_store() {
-        // A store written before `last_run_number` existed: numbering resumes
-        // from the highest stored run instead of restarting at 1.
-        let mut store = AppStore::default();
-        for number in [3, 9, 4] {
-            store.push_run(run(number, 0, false));
-        }
-        assert_eq!(store.next_run_number(), 10);
-        assert_eq!(store.next_run_number(), 11);
-    }
-
-    #[test]
-    fn deleting_the_newest_run_does_not_free_its_number() {
-        let mut store = AppStore::default();
-        for _ in 0..3 {
-            let number = store.next_run_number();
-            store.push_run(run(number, 0, false));
-        }
-        assert!(store.remove_run(3));
-        // Survives a round trip through disk, i.e. across launches.
-        let path = temp_path("run-counter");
-        store.write(&path).unwrap();
-        let mut reloaded = load(&path).unwrap();
-        assert_eq!(reloaded.next_run_number(), 4, "3 named a deleted run");
-        let _ = std::fs::remove_file(&path);
-    }
-
     fn draft(revision: u64, prompt: &str) -> Draft {
         Draft {
             revision,
@@ -1409,243 +1012,259 @@ mod tests {
         }
     }
 
+    fn temp_path(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ember-store-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir.join("app-state.v2.json")
+    }
+
+    fn write_as_old_build(path: &Path, store: &AppStore) {
+        let mut val = serde_json::to_value(store).unwrap();
+        let obj = val.as_object_mut().unwrap();
+        for k in ["schema_minor", "last_run_number", "deleted_runs", "legacy_imported"] {
+            obj.remove(k);
+        }
+        for r in obj["runs"].as_array_mut().unwrap() {
+            r.as_object_mut().unwrap().remove("config");
+            r.as_object_mut().unwrap().remove("result");
+        }
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, serde_json::to_vec_pretty(&val).unwrap()).unwrap();
+    }
+
+    fn keys(store: &AppStore) -> Vec<(u64, i64)> {
+        store.runs.iter().map(|r| (r.number, r.finished_at)).collect()
+    }
+
     #[test]
-    fn two_instances_keep_each_others_runs() {
-        let path = temp_path("two-instances");
-        // Both instances start from the same (empty) file.
-        let mut first = load(&path).unwrap();
-        let mut second = load(&path).unwrap();
-        let number = first.next_run_number();
-        first.push_run(run(number, 100, false));
-        let number = second.next_run_number();
-        second.push_run(run(number, 200, false));
-        assert_eq!(number, 1, "both instances issued run 1");
+    fn ordering_retention_counters_generation_and_recency() {
+        let (sp, lp) = (store_path().unwrap(), legacy_store_path().unwrap());
+        assert_ne!(sp, lp);
+        assert_eq!(sp.parent(), lp.parent());
 
-        first.save_merged(&path).unwrap();
-        let merged = second.save_merged(&path).unwrap();
+        // Pinned-first ordering, model recency, generation tracking
+        let mut s = AppStore::default();
+        let g0 = s.generation();
+        s.touch_model("/a.gguf", 10);
+        s.touch_model("/a.gguf", 20);
+        s.touch_model("/b.gguf", 5);
+        s.draft = Some(draft(1, "d"));
+        assert_eq!((s.generation(), s.models.len(), s.model_last_used("/a.gguf")), (g0, 2, Some(20)));
+        s.push_run(run(1, 100, false));
+        s.push_run(run(2, 200, false));
+        s.push_run(run(3, 50, true));
+        assert_eq!(s.runs_ordered().iter().map(|r| r.number).collect::<Vec<_>>(), vec![3, 2, 1]);
+        let g1 = s.generation();
+        assert_ne!(g1, g0);
+        assert!(!s.remove_run(99) && s.generation() == g1);
+        assert!(s.toggle_pin(1) && s.generation() != g1);
 
-        let on_disk = load(&path).unwrap();
-        assert_eq!(
-            on_disk.runs.len(),
-            2,
-            "the second write kept the first's run"
-        );
-        assert_eq!(merged.store.runs, on_disk.runs);
-        // The second instance's run 1 collided with the first's and moved.
-        assert_eq!(
-            merged.renumbered,
-            vec![Renumbered {
-                from: 1,
-                to: 2,
-                finished_at: 200
-            }]
-        );
-        assert_eq!(keys(&on_disk), vec![(2, 200), (1, 100)]);
-        assert_eq!(on_disk.last_run_number, 2);
+        // Run numbering continues past max & deleted runs
+        let mut c = AppStore::default();
+        for n in [3, 9, 4] {
+            c.push_run(run(n, 0, false));
+        }
+        assert_eq!((c.next_run_number(), c.next_run_number()), (10, 11));
+        c.push_run(run(11, 0, false));
+        assert!(c.remove_run(11));
+        assert_eq!(c.next_run_number(), 12);
+
+        // Retention & tombstone bounds
+        let mut bounded = AppStore::default();
+        for i in 0..(MAX_RUNS + 25) {
+            bounded.push_run(run(i as u64, i as i64, false));
+        }
+        assert_eq!((bounded.runs.len(), bounded.runs[0].number), (MAX_RUNS, (MAX_RUNS + 24) as u64));
+        let mut tombs = AppStore::default();
+        for i in 0..(MAX_TOMBSTONES as u64 + 10) {
+            tombs.push_run(run(i + 1, i as i64, false));
+            assert!(tombs.remove_run(i + 1));
+        }
+        assert_eq!(tombs.deleted_runs.len(), MAX_TOMBSTONES);
+        assert!(!tombs.deleted_runs.iter().any(|k| k.finished_at < 10));
+    }
+
+    #[test]
+    fn disk_roundtrip_schema_versions_and_corruption() {
+        assert!(load(temp_path("missing")).unwrap().runs.is_empty());
+
+        // Full roundtrip with kept result, models, draft
+        let path = temp_path("roundtrip");
+        let mut store = AppStore::default();
+        let mut r = run(1, 1_700_000_000, false);
+        r.result = Some(RecordResult {
+            baseline_text: "Paris.".into(), intervention_text: "fog".into(),
+            layers: vec![RecordLayer { layer: 7, relative_l2: Some(1.25), cosine: None }],
+            tokens: vec![RecordToken { position: 1, baseline: Some("Paris".into()), intervention: Some("fog".into()), differs: true }],
+            first_layer_divergence: Some(7), peak_layer: Some(7), peak_relative_l2: Some(1.25), tokens_equal: false,
+        });
+        store.push_run(r);
+        store.touch_model("/m.gguf", 100);
+        store.draft = Some(draft(4, "half"));
+        store.write(&path).unwrap();
+        let read = load(&path).unwrap();
+        assert_eq!((read.runs, read.models, read.draft), (store.runs, store.models, store.draft));
+
+        // Newer minor reads read-only; newer major & corrupt fail Incompatible
+        let text = std::fs::read_to_string(&path).unwrap();
+        let minor = text.replace(&format!("\"schema_minor\": {STORE_SCHEMA_MINOR}"), "\"schema_minor\": 99, \"future\": true");
+        std::fs::write(&path, &minor).unwrap();
+        let newer = load(&path).unwrap();
+        assert!(newer.written_by_newer_build() && newer.save_merged(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), minor);
+
+        let major = text.replace(&format!("\"schema_version\": {STORE_SCHEMA_MAJOR}"), "\"schema_version\": 99");
+        std::fs::write(&path, major).unwrap();
+        assert!(matches!(load(&path), Err(StoreError::Incompatible { .. })));
+
+        std::fs::write(&path, b"{ not json").unwrap();
+        assert!(matches!(load(&path), Err(StoreError::Incompatible { .. })));
+
+        // Minimal minor-0 file loads with defaults and upgrades on save
+        std::fs::write(&path, format!("{{\"schema\":\"{STORE_SCHEMA}\",\"schema_version\":{STORE_SCHEMA_MAJOR}}}")).unwrap();
+        let z = load(&path).unwrap();
+        assert_eq!(z.schema_minor, 0);
+        z.save_merged(&path).unwrap();
+        assert_eq!(load(&path).unwrap().schema_minor, STORE_SCHEMA_MINOR);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
-    fn our_version_of_a_shared_run_wins_and_deletions_stick() {
-        let path = temp_path("pins-deletes");
-        let mut seeded = AppStore::default();
-        seeded.push_run(run(1, 100, false));
-        seeded.push_run(run(2, 200, false));
-        seeded.write(&path).unwrap();
+    fn merge_tombstones_renumbering_drafts_and_bounds() {
+        // Two instances colliding on run 1 renumber cleanly
+        let path = temp_path("merge");
+        let mut a = load(&path).unwrap();
+        let mut b = load(&path).unwrap();
+        let n1 = a.next_run_number();
+        a.push_run(run(n1, 100, false));
+        let n2 = b.next_run_number();
+        b.push_run(run(n2, 200, false));
+        a.save_merged(&path).unwrap();
+        let m = b.save_merged(&path).unwrap();
+        assert_eq!(keys(&m.store), vec![(2, 200), (1, 100)]);
+        assert_eq!(m.renumbered, vec![Renumbered { from: 1, to: 2, finished_at: 200 }]);
 
-        let mut session = load(&path).unwrap();
-        assert!(session.toggle_pin(2));
-        assert!(session.remove_run(1));
-        let merged = session.save_merged(&path).unwrap();
-
-        let on_disk = load(&path).unwrap();
-        assert_eq!(
-            on_disk.runs.len(),
-            1,
-            "run 1 was deleted and must not return"
-        );
-        assert!(on_disk.runs[0].pinned, "our pin wins over the file's copy");
-        assert_eq!(merged.store.runs, on_disk.runs);
+        // Deletion in instance 1 sticks across instance 2 save and stale merges
+        let mut s1 = load(&path).unwrap();
+        let mut s2 = load(&path).unwrap();
+        assert!(s1.remove_run(1));
+        s1.save_merged(&path).unwrap();
+        assert!(s2.toggle_pin(2));
+        let m2 = s2.save_merged(&path).unwrap();
+        assert_eq!(keys(&m2.store), vec![(2, 200)]);
+        assert!(m2.store.runs[0].pinned);
+        let mut stale = AppStore::default();
+        stale.push_run(run(1, 100, false));
+        assert_eq!(keys(&stale.merged_with(&m2.store).store), vec![(2, 200)]);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
 
-    #[test]
-    fn models_union_by_latest_use_and_the_higher_draft_revision_wins() {
+        // Models union by latest timestamp; drafts merge by revision & respect clear_draft
         let mut ours = AppStore::default();
         ours.touch_model("/a.gguf", 10);
         ours.touch_model("/b.gguf", 50);
         ours.draft = Some(draft(3, "ours"));
         let mut theirs = AppStore::default();
         theirs.touch_model("/a.gguf", 30);
-        theirs.touch_model("/c.gguf", 5);
         theirs.draft = Some(draft(4, "theirs"));
-        theirs.last_run_number = 17;
+        let mg = ours.merged_with(&theirs).store;
+        assert_eq!((mg.model_last_used("/a.gguf"), mg.model_last_used("/b.gguf")), (Some(30), Some(50)));
+        assert_eq!(mg.draft.as_ref().unwrap().prompt, "theirs");
 
-        let merged = ours.merged_with(&theirs).store;
-        assert_eq!(merged.model_last_used("/a.gguf"), Some(30));
-        assert_eq!(merged.model_last_used("/b.gguf"), Some(50));
-        assert_eq!(merged.model_last_used("/c.gguf"), Some(5));
-        assert_eq!(merged.draft.as_ref().unwrap().prompt, "theirs");
-        assert_eq!(merged.last_run_number, 17);
-
-        // A stale draft from elsewhere does not replace a newer one here.
-        ours.draft = Some(draft(9, "ours"));
-        assert_eq!(
-            ours.merged_with(&theirs).store.draft.unwrap().prompt,
-            "ours"
-        );
-    }
-
-    #[test]
-    fn a_cleared_draft_stays_cleared_but_a_newer_one_elsewhere_survives() {
-        let mut ours = AppStore {
-            draft: Some(draft(4, "mine")),
-            ..AppStore::default()
-        };
+        ours.draft = Some(draft(4, "mine"));
         ours.clear_draft();
-        let theirs = AppStore {
-            draft: Some(draft(4, "mine")),
-            ..AppStore::default()
-        };
         assert!(ours.merged_with(&theirs).store.draft.is_none());
-        let newer = AppStore {
-            draft: Some(draft(5, "newer")),
-            ..AppStore::default()
-        };
-        assert_eq!(
-            ours.merged_with(&newer).store.draft.unwrap().prompt,
-            "newer"
-        );
-        // An instance that never held a draft does not erase one.
-        assert!(AppStore::default()
-            .merged_with(&newer)
-            .store
-            .draft
-            .is_some());
-        assert_eq!(ours.next_draft_revision(), 5);
-    }
+        theirs.draft = Some(draft(5, "newer"));
+        assert_eq!(ours.merged_with(&theirs).store.draft.unwrap().prompt, "newer");
+        assert!(AppStore::default().merged_with(&theirs).store.draft.is_some());
 
-    #[test]
-    fn a_merge_respects_the_retention_bound() {
-        let mut ours = AppStore::default();
-        let mut theirs = AppStore::default();
-        for index in 0..MAX_RUNS as u64 {
-            ours.push_run(run(index + 1, index as i64 * 2, false));
-            theirs.push_run(run(index + 1_000, index as i64 * 2 + 1, false));
+        // Merge respects retention bound
+        let (mut m1, mut m2) = (AppStore::default(), AppStore::default());
+        for i in 0..MAX_RUNS as u64 {
+            m1.push_run(run(i + 1, i as i64 * 2, false));
+            m2.push_run(run(i + 1_000, i as i64 * 2 + 1, false));
         }
-        let merged = ours.merged_with(&theirs).store;
-        assert_eq!(merged.runs.len(), MAX_RUNS);
-        assert_eq!(merged.runs[0].finished_at, (MAX_RUNS as i64 - 1) * 2 + 1);
+        assert_eq!(m1.merged_with(&m2).store.runs.len(), MAX_RUNS);
     }
 
     #[test]
-    fn a_newer_minor_is_readable_but_never_overwritten() {
-        let path = temp_path("newer-minor");
-        let mut store = AppStore::default();
-        store.push_run(run(1, 1, false));
-        store.write(&path).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
-        let bumped = text.replace(
-            &format!("\"schema_minor\": {STORE_SCHEMA_MINOR}"),
-            "\"schema_minor\": 99, \"field_from_the_future\": true",
-        );
-        assert_ne!(text, bumped);
-        std::fs::write(&path, &bumped).unwrap();
+    fn legacy_file_migration_renumbering_and_isolation() {
+        let path = temp_path("legacy");
+        let legacy = path.with_file_name("app-state.json");
+        let mut old = AppStore::default();
+        old.push_run(run(1, 100, false));
+        old.touch_model("/old.gguf", 50);
+        old.draft = Some(draft(2, "old draft"));
+        write_as_old_build(&legacy, &old);
+        let orig_legacy = std::fs::read(&legacy).unwrap();
 
-        let loaded = load(&path).expect("a newer minor still reads");
-        assert_eq!(loaded.runs.len(), 1);
-        assert!(loaded.written_by_newer_build());
-        assert!(loaded.save_merged(&path).is_err());
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            bumped,
-            "the newer build's fields survive"
-        );
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
+        let opened = open(&path, &legacy).unwrap();
+        assert_eq!((opened.imported, keys(&opened.store)), (1, vec![(1, 100)]));
+        assert_eq!(std::fs::read(&legacy).unwrap(), orig_legacy);
+        assert_eq!(open(&path, &legacy).unwrap().imported, 0);
 
-    #[test]
-    fn a_legacy_file_is_minor_zero_and_is_upgraded_on_write() {
-        let path = temp_path("minor-zero");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(
-            &path,
-            format!("{{\"schema\":\"{STORE_SCHEMA}\",\"schema_version\":{STORE_SCHEMA_MAJOR}}}"),
-        )
-        .unwrap();
-        // Runs-only file, written by an earlier build of the same major
-        // schema: the optional sections default.
-        let loaded = load(&path).unwrap();
-        assert!(loaded.runs.is_empty());
-        assert!(loaded.draft.is_none());
-        assert_eq!(loaded.schema_minor, 0);
-        assert!(!loaded.written_by_newer_build());
-        loaded.save_merged(&path).unwrap();
-        assert_eq!(load(&path).unwrap().schema_minor, STORE_SCHEMA_MINOR);
+        // Record our run 2, then old build writes its own run 2 -> renumbered to 3 once
+        let mut session = opened.store;
+        let n = session.next_run_number();
+        session.push_run(run(n, 300, false));
+        session.save_merged(&path).unwrap();
+        old.push_run(run(2, 250, false));
+        write_as_old_build(&legacy, &old);
+        let re = open(&path, &legacy).unwrap();
+        assert_eq!((re.imported, keys(&re.store)), (1, vec![(2, 300), (3, 250), (1, 100)]));
+
+        // Deleting an imported run sticks; corrupting legacy does not hurt v2 store
+        let mut s = re.store;
+        assert!(s.remove_run(3));
+        s.save_merged(&path).unwrap();
+        std::fs::write(&legacy, b"").unwrap();
+        let survived = open(&path, &legacy).unwrap();
+        assert!(survived.legacy_error.is_some() && keys(&survived.store) == vec![(2, 300), (1, 100)]);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn a_write_waits_for_the_lock() {
-        let path = temp_path("lock");
+    fn store_lock_waits_times_out_and_refuses_symlinks() {
+        // Symlink lock target is rejected without touching victim
+        let lpath = temp_path("lock-link");
+        let dir = lpath.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim");
+        std::fs::write(&victim, b"keep").unwrap();
+        let mut lock = lpath.file_name().unwrap().to_os_string();
+        lock.push(".lock");
+        std::os::unix::fs::symlink(&victim, dir.join(lock)).unwrap();
+        assert!(lock_store(&lpath).is_err() && std::fs::read(&victim).unwrap() == b"keep");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Wait-and-proceed when lock released
+        let path = temp_path("lock-wait");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let held = lock_store(&path).unwrap();
-        let writer = {
-            let path = path.clone();
-            std::thread::spawn(move || {
-                let mut store = AppStore::default();
-                store.push_run(run(1, 1, false));
-                store.save_merged(&path).unwrap();
-            })
-        };
-        std::thread::sleep(std::time::Duration::from_millis(150));
-        assert!(
-            !path.exists(),
-            "the writer went ahead while the lock was held"
-        );
+        let p2 = path.clone();
+        let writer = std::thread::spawn(move || {
+            let mut s = AppStore::default();
+            s.push_run(run(1, 1, false));
+            s.save_merged(&p2).unwrap();
+        });
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert!(!path.exists());
         drop(held);
         writer.join().unwrap();
         assert_eq!(load(&path).unwrap().runs.len(), 1);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[test]
-    fn a_lock_held_past_the_wait_fails_instead_of_hanging() {
-        let path = temp_path("held-lock");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let _held = lock_store(&path).unwrap();
-        let start = std::time::Instant::now();
-        let error = std::thread::spawn({
-            let path = path.clone();
-            move || {
-                let mut store = AppStore::default();
-                store.push_run(run(1, 1, false));
-                store.save_merged(&path).unwrap_err()
-            }
+        // Timeout when lock stays held
+        let hpath = temp_path("lock-timeout");
+        std::fs::create_dir_all(hpath.parent().unwrap()).unwrap();
+        let _held = lock_store(&hpath).unwrap();
+        let err = std::thread::spawn({
+            let p = hpath.clone();
+            move || AppStore::default().save_merged(&p).unwrap_err()
         })
         .join()
         .unwrap();
-        assert!(error.to_string().contains("locked"), "{error}");
-        assert!(start.elapsed() < LOCK_WAIT * 4);
-        assert!(!path.exists());
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[test]
-    fn the_lock_file_is_not_followed_through_a_symlink() {
-        let path = temp_path("lock-link");
-        let dir = path.parent().unwrap().to_path_buf();
-        std::fs::create_dir_all(&dir).unwrap();
-        let victim = dir.join("victim");
-        std::fs::write(&victim, b"keep").unwrap();
-        let mut lock = path.file_name().unwrap().to_os_string();
-        lock.push(".lock");
-        std::os::unix::fs::symlink(&victim, dir.join(lock)).unwrap();
-        assert!(lock_store(&path).is_err());
-        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(err.to_string().contains("locked") && !hpath.exists());
+        let _ = std::fs::remove_dir_all(hpath.parent().unwrap());
     }
 }

@@ -21,9 +21,7 @@ use ember::model::{ForwardModel, Gpt2};
 use ember::quant_k::KStrategy;
 use ember::tensor::CpuTensor;
 
-#[path = "common/gguf.rs"]
-mod gguf;
-use gguf::*;
+use crate::gguf::*;
 
 /// Write `bytes` to `<tmp>/ember_parity_test/<name>` and return the path.
 /// Use a unique name per test: parallel tests must not truncate a file

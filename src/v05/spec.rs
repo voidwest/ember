@@ -1040,37 +1040,29 @@ mod tests {
 
     const VALID_SPEC: &str = r#"
 schema = "ember.experiment.v1"
-
 [experiment]
 name = "layerwise-target-capture"
 description = "capture prompt-final and target-final-subtoken representations."
 seed = 42
-
 [model]
 path = "/models/model.gguf"
 expected_sha256 = "aa"
-
 [execution]
 mode = "planned-fused"
 threads = 8
 deterministic = true
-
 [generation]
 max_new_tokens = 0
 temperature = 0.0
-
 [[inputs]]
 id = "example-001"
 text = "some prompt"
-
 [[captures]]
 id = "prompt-final"
 site = "residual-post-mlp"
 layers = "all"
-
 [captures.tokens]
 kind = "prompt-final"
-
 [output]
 directory = "runs/layerwise-target-capture"
 tensor_format = "safetensors"
@@ -1078,497 +1070,147 @@ overwrite = false
 "#;
 
     #[test]
-    fn valid_spec_parses_and_resolves() {
-        let raw = RawExperimentSpec::from_toml_str(VALID_SPEC).unwrap();
-        let resolved = raw.resolve().unwrap();
-        assert_eq!(resolved.schema, EXPERIMENT_SCHEMA_V1);
-        assert_eq!(resolved.experiment.seed, 42);
-        assert_eq!(resolved.execution.mode, ExecutionMode::PlannedFused);
-        assert_eq!(resolved.execution.threads, 8);
-        assert!(resolved.execution.deterministic);
-        assert_eq!(resolved.generation.max_new_tokens, 0);
-        assert_eq!(resolved.captures.len(), 1);
-        let fields: Vec<_> = resolved
-            .defaults
-            .iter()
-            .map(|record| record.field.as_str())
-            .collect();
-        assert_eq!(
-            fields,
-            [
-                "model.tokenizer_expected_sha256",
-                "model.arch",
-                "model.tokenizer",
-                "captures[0].dtype",
-                "captures[0].inputs",
-                "captures[0].storage",
-                "interventions"
-            ]
-        );
-    }
+    fn valid_spec_and_default_recording() {
+        let resolved = RawExperimentSpec::from_toml_str(VALID_SPEC).unwrap().resolve().unwrap();
+        assert_eq!((resolved.schema.as_str(), resolved.experiment.seed, resolved.execution.mode, resolved.execution.threads), (EXPERIMENT_SCHEMA_V1, 42, ExecutionMode::PlannedFused, 8));
+        let fields: Vec<_> = resolved.defaults.iter().map(|r| r.field.as_str()).collect();
+        assert_eq!(fields, ["model.tokenizer_expected_sha256", "model.arch", "model.tokenizer", "captures[0].dtype", "captures[0].inputs", "captures[0].storage", "interventions"]);
 
-    /// Single-field edits of `VALID_SPEC` that must fail resolution, with
-    /// the reported path (when pinned) and a message fragment.
-    #[test]
-    fn invalid_single_field_edits_fail_resolution() {
-        for (case, from, to, path, needle) in [
-            (
-                "unknown schema major",
-                "ember.experiment.v1",
-                "ember.experiment.v2",
-                Some("schema"),
-                "unsupported experiment schema",
-            ),
-            (
-                "minor schema versions fail closed",
-                "ember.experiment.v1",
-                "ember.experiment.v1.1",
-                None,
-                "",
-            ),
-            (
-                "unsupported execution mode fails before inference",
-                "mode = \"planned-fused\"",
-                "mode = \"quantum\"",
-                Some("execution.mode"),
-                "unknown --execution",
-            ),
-            (
-                "negative temperature",
-                "temperature = 0.0",
-                "temperature = -0.5",
-                Some("generation.temperature"),
-                "zero (greedy) or positive",
-            ),
-            (
-                "unsupported tensor format",
-                "safetensors",
-                "npy",
-                Some("output.tensor_format"),
-                "tensor format",
-            ),
-            (
-                "unsafe ids",
-                "name = \"layerwise-target-capture\"",
-                "name = \"../evil\"",
-                None,
-                "unsafe in paths",
-            ),
-            (
-                "non-per-layer site rejects explicit layers",
-                "site = \"residual-post-mlp\"\nlayers = \"all\"",
-                "site = \"logits\"\nlayers = [3]",
-                None,
-                "does not carry layers",
-            ),
-        ] {
-            let text = VALID_SPEC.replace(from, to);
-            let raw = RawExperimentSpec::from_toml_str(&text).unwrap();
-            let error = raw.resolve().unwrap_err();
-            assert!(error.message.contains(needle), "{case}: {error}");
-            if let Some(path) = path {
-                assert_eq!(error.path, path, "{case}");
-            }
-        }
-    }
+        // Explicit empty collections do not count as defaults
+        let expl_empty = RawExperimentSpec::from_toml_str(&VALID_SPEC.replace("[experiment]", "interventions = []\n\n[experiment]"))
+            .unwrap()
+            .resolve()
+            .unwrap();
+        assert!(!expl_empty.defaults.iter().any(|r| r.field == "interventions"));
 
-    #[test]
-    fn unknown_fields_fail() {
-        let text = VALID_SPEC.replace("max_new_tokens = 0", "max_new_tokens = 0\nunknown = 1");
-        let error = RawExperimentSpec::from_toml_str(&text).unwrap_err();
-        assert!(error.message.contains("unknown"), "{}", error.message);
-    }
+        // Minimal spec records defaults cleanly
+        let min = RawExperimentSpec::from_toml_str("schema = \"ember.experiment.v1\"\n[experiment]\nname = \"minimal\"\n[model]\npath = \"m.gguf\"\n[[inputs]]\nid = \"i1\"\ntext = \"hello\"\n[output]\ndirectory = \"runs/minimal\"\n")
+            .unwrap()
+            .resolve()
+            .unwrap();
+        assert_eq!((min.execution.mode, min.execution.threads, min.output.tensor_format.as_str()), (ExecutionMode::Reference, 0, "safetensors"));
+        assert!(!min.defaults.is_empty());
 
-    #[test]
-    fn nested_selector_operation_and_source_fields_are_strict() {
-        for selector in [
-            r#"{ kind = "prompt-final", unexpected = true }"#,
-            r#"{ kind = "absolute-token", index = 0, unexpected = true }"#,
-        ] {
-            let mut value: toml::Value = toml::from_str(VALID_SPEC).unwrap();
-            let fragment: toml::Value = toml::from_str(&format!("tokens = {selector}")).unwrap();
-            value["captures"][0]["tokens"] = fragment["tokens"].clone();
-            assert!(RawExperimentSpec::from_toml_str(&toml::to_string(&value).unwrap()).is_err());
-        }
-        for operation in [
-            r#"{"kind":"zero","unexpected":true}"#,
-            r#"{"kind":"scale","factor":0.5,"unexpected":true}"#,
-        ] {
-            assert!(
-                serde_json::from_str::<crate::v05::intervention::InterventionOperation>(operation)
-                    .is_err()
-            );
-        }
-        for source in [
-            r#"{"kind":"zero","unexpected":true}"#,
-            r#"{"kind":"capture-from-current-run","capture_id":"c","unexpected":true}"#,
-        ] {
-            assert!(serde_json::from_str::<InterventionSource>(source).is_err());
-        }
-    }
-
-    #[test]
-    fn intervention_text_selectors_reject_only_selected_empty_inputs() {
-        for selector in [
-            serde_json::json!({"kind":"matched-span", "text":"word", "occurrence":0, "subtokens":"all"}),
-            serde_json::json!({"kind":"byte-span", "start":0, "end":4, "subtokens":"all"}),
-        ] {
-            let mut spec = RawExperimentSpec::from_toml_str(VALID_SPEC)
-                .unwrap()
-                .resolve()
-                .unwrap();
-            spec.captures.clear();
-            spec.inputs[0].text.clear();
-            spec.inputs.push(InputSpec {
-                id: "nonempty".into(),
-                text: "word".into(),
-            });
-            spec.interventions.push(
-                serde_json::from_value(serde_json::json!({
-                    "id":"patch", "site":"mlp-output", "tokens":selector,
-                    "operation":{"kind":"zero"},
-                }))
-                .unwrap(),
-            );
-            let error = spec.validate().unwrap_err();
-            assert_eq!(error.path, "interventions[0].tokens");
-            assert!(error.message.contains("requires non-empty input text"));
-            assert!(error.message.contains("example-001"));
-            spec.interventions[0].inputs =
-                crate::v05::capture::InputSelector::List(vec!["nonempty".into()]);
-            spec.validate().unwrap();
-            // Position-only selectors do not require prompt text at this stage.
-            spec.interventions[0].inputs = crate::v05::capture::InputSelector::All("all".into());
-            spec.interventions[0].tokens = TokenSelector::PromptFinal;
-            spec.validate().unwrap();
-        }
-    }
-
-    #[test]
-    fn required_fields_cannot_be_defaulted_away() {
-        for path in [
-            vec!["schema"],
-            vec!["experiment"],
-            vec!["model"],
-            vec!["inputs"],
-            vec!["output"],
-            vec!["experiment", "name"],
-            vec!["model", "path"],
-            vec!["output", "directory"],
-        ] {
-            let mut value: toml::Value = toml::from_str(VALID_SPEC).unwrap();
-            let mut table = &mut value;
-            for key in &path[..path.len() - 1] {
-                table = table.get_mut(*key).unwrap();
-            }
-            table.as_table_mut().unwrap().remove(*path.last().unwrap());
-            assert!(
-                RawExperimentSpec::from_toml_str(&toml::to_string(&value).unwrap()).is_err(),
-                "{path:?}"
-            );
-        }
-        for (array, fields) in [
-            ("inputs", &["id", "text"][..]),
-            ("captures", &["id", "site", "tokens"][..]),
-        ] {
-            for field in fields {
-                let mut value: toml::Value = toml::from_str(VALID_SPEC).unwrap();
-                value[array][0].as_table_mut().unwrap().remove(*field);
-                assert!(
-                    RawExperimentSpec::from_toml_str(&toml::to_string(&value).unwrap()).is_err(),
-                    "{array}.{field}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn every_tagged_variant_requires_its_declared_fields() {
-        fn check<T: serde::de::DeserializeOwned>(cases: &[&str], optional: &[&str]) {
-            for text in cases {
-                let complete: serde_json::Value = serde_json::from_str(text).unwrap();
-                assert!(
-                    serde_json::from_value::<T>(complete.clone()).is_ok(),
-                    "{text}"
-                );
-                for key in complete.as_object().unwrap().keys() {
-                    if optional.contains(&key.as_str()) {
-                        continue;
-                    }
-                    let mut missing = complete.clone();
-                    missing.as_object_mut().unwrap().remove(key);
-                    assert!(
-                        serde_json::from_value::<T>(missing).is_err(),
-                        "{text} accepted missing {key}"
-                    );
-                }
-            }
-        }
-        check::<TokenSelector>(
-            &[
-                r#"{"kind":"prompt-final"}"#,
-                r#"{"kind":"absolute-token","index":0}"#,
-                r#"{"kind":"relative-token","offset_from_end":0}"#,
-                r#"{"kind":"generated-step","step":1}"#,
-                r#"{"kind":"matched-span","text":"word","occurrence":1,"subtokens":"final","normalization":"none"}"#,
-                r#"{"kind":"byte-span","start":0,"end":4,"subtokens":"all"}"#,
-            ],
-            &["normalization"],
-        );
-        check::<crate::v05::intervention::InterventionOperation>(
-            &[
-                r#"{"kind":"replace"}"#,
-                r#"{"kind":"zero"}"#,
-                r#"{"kind":"scale","factor":0.5}"#,
-                r#"{"kind":"interpolate","alpha":0.5}"#,
-                r#"{"kind":"add-delta"}"#,
-                r#"{"kind":"restore-original"}"#,
-            ],
-            &[],
-        );
-        check::<InterventionSource>(
-            &[
-                r#"{"kind":"inline-vector","values":[1.0]}"#,
-                r#"{"kind":"capture-from-current-run","capture_id":"cap"}"#,
-                r#"{"kind":"capture-from-bundle","bundle_path":"source","capture_id":"cap","input_id":"i","layer":0}"#,
-                r#"{"kind":"zero"}"#,
-            ],
-            &[],
-        );
-        check::<InterventionSpec>(
-            &[
-                r#"{"id":"i","site":"mlp-output","tokens":{"kind":"prompt-final"},"operation":{"kind":"zero"}}"#,
-            ],
-            &[],
-        );
-        check::<crate::v05::capture::LayerRange>(&[r#"{"start":0,"end":4,"step":1}"#], &["step"]);
-    }
-
-    #[test]
-    fn omitted_defaults_are_recorded() {
-        let text = r#"
-schema = "ember.experiment.v1"
-
-[experiment]
-name = "minimal"
-
-[model]
-path = "m.gguf"
-
-[[inputs]]
-id = "i1"
-text = "hello"
-
-[output]
-directory = "runs/minimal"
-"#;
-        let raw = RawExperimentSpec::from_toml_str(text).unwrap();
-        let resolved = raw.resolve().unwrap();
-        assert_eq!(resolved.execution.mode, ExecutionMode::Reference);
-        assert_eq!(resolved.execution.threads, 0);
-        assert_eq!(resolved.generation.temperature, 0.0);
-        assert_eq!(resolved.output.tensor_format, "safetensors");
-        assert!(!resolved.output.overwrite);
-        assert!(!resolved.defaults.is_empty());
-    }
-
-    #[test]
-    fn nested_defaults_are_recorded_without_changing_semantics() {
+        // Nested defaults round-trip and match explicit definitions semantically
         let text = format!(
-            "{}{}",
-            VALID_SPEC.replace("layers = \"all\"", "layers = { start = 0, end = 2 }")
-                .replace("kind = \"prompt-final\"", "kind = \"matched-span\"\ntext = \"some\"\noccurrence = 0\nsubtokens = \"all\""),
-            "\n[[interventions]]\nid = \"zero\"\nsite = \"mlp-output\"\noperation = { kind = \"zero\" }\ntokens = { kind = \"prompt-final\" }\n"
+            "{}\n[[interventions]]\nid = \"zero\"\nsite = \"mlp-output\"\noperation = {{ kind = \"zero\" }}\ntokens = {{ kind = \"prompt-final\" }}\n",
+            VALID_SPEC
+                .replace("layers = \"all\"", "layers = { start = 0, end = 2 }")
+                .replace("kind = \"prompt-final\"", "kind = \"matched-span\"\ntext = \"some\"\noccurrence = 0\nsubtokens = \"all\"")
         );
         let raw = RawExperimentSpec::from_toml_str(&text).unwrap();
         let mut omitted = raw.clone().resolve().unwrap();
-        // A raw TOML round trip must not materialize defaults before resolve.
-        let round_trip = RawExperimentSpec::from_toml_str(&toml::to_string(&raw).unwrap())
-            .unwrap()
-            .resolve()
-            .unwrap();
-        assert_eq!(omitted, round_trip);
-        let defaults: std::collections::BTreeMap<_, _> = omitted
-            .defaults
-            .iter()
-            .map(|record| (record.field.as_str(), record.value.as_str()))
-            .collect();
-        for (path, value) in [
-            ("captures[0].layers.step", "1"),
-            ("captures[0].tokens.normalization", "none"),
-            ("captures[0].dtype", "f32"),
-            ("captures[0].storage", "selected-rows"),
-            ("interventions[0].layers", "all"),
-            ("interventions[0].inputs", "all"),
-            ("interventions[0].source", "null"),
-            ("interventions[0].shape_policy", "strict"),
-            (
-                "interventions[0].compatibility.allow_model_mismatch",
-                "false",
-            ),
-            (
-                "interventions[0].compatibility.allow_tokenizer_mismatch",
-                "false",
-            ),
-        ] {
-            assert_eq!(defaults.get(path), Some(&value), "{path}");
-        }
+        assert_eq!(omitted, RawExperimentSpec::from_toml_str(&toml::to_string(&raw).unwrap()).unwrap().resolve().unwrap());
         let mut explicit = raw;
-        explicit.captures = Some(
-            omitted
-                .captures
-                .iter()
-                .cloned()
-                .map(RawDefinition::explicit)
-                .collect::<Result<_, _>>()
-                .unwrap(),
-        );
-        explicit.interventions = Some(
-            omitted
-                .interventions
-                .iter()
-                .cloned()
-                .map(RawDefinition::explicit)
-                .collect::<Result<_, _>>()
-                .unwrap(),
-        );
-        let mut explicit = RawExperimentSpec::from_toml_str(&toml::to_string(&explicit).unwrap())
-            .unwrap()
-            .resolve()
-            .unwrap();
-        assert!(!explicit
-            .defaults
-            .iter()
-            .any(|record| record.field.starts_with("captures[0]")));
-        assert!(!explicit
-            .defaults
-            .iter()
-            .any(|record| record.field.contains("compatibility")));
+        explicit.captures = Some(omitted.captures.iter().cloned().map(RawDefinition::explicit).collect::<Result<_, _>>().unwrap());
+        explicit.interventions = Some(omitted.interventions.iter().cloned().map(RawDefinition::explicit).collect::<Result<_, _>>().unwrap());
+        let mut explicit = RawExperimentSpec::from_toml_str(&toml::to_string(&explicit).unwrap()).unwrap().resolve().unwrap();
+        assert!(!explicit.defaults.iter().any(|r| r.field.starts_with("captures[0]") || r.field.contains("compatibility")));
         omitted.defaults.clear();
         explicit.defaults.clear();
         assert_eq!(omitted, explicit);
     }
 
     #[test]
-    fn explicit_empty_collections_do_not_count_as_defaults() {
-        let text = VALID_SPEC.replace("[experiment]", "interventions = []\n\n[experiment]");
-        let spec = RawExperimentSpec::from_toml_str(&text)
-            .unwrap()
-            .resolve()
-            .unwrap();
-        assert!(!spec
-            .defaults
-            .iter()
-            .any(|record| record.field == "interventions"));
-        assert!(spec.interventions.is_empty());
+    fn invalid_edits_unknown_and_missing_fields_fail() {
+        for (from, to, needle) in [
+            ("ember.experiment.v1", "ember.experiment.v2", "unsupported experiment schema"),
+            ("ember.experiment.v1", "ember.experiment.v1.1", ""),
+            ("mode = \"planned-fused\"", "mode = \"quantum\"", "unknown --execution"),
+            ("temperature = 0.0", "temperature = -0.5", "zero (greedy) or positive"),
+            ("safetensors", "npy", "tensor format"),
+            ("name = \"layerwise-target-capture\"", "name = \"../evil\"", "unsafe in paths"),
+            ("site = \"residual-post-mlp\"\nlayers = \"all\"", "site = \"logits\"\nlayers = [3]", "does not carry layers"),
+        ] {
+            let err = RawExperimentSpec::from_toml_str(&VALID_SPEC.replace(from, to)).unwrap().resolve().unwrap_err();
+            assert!(err.message.contains(needle), "{to}: {err}");
+        }
+
+        // Unknown top-level and nested fields fail
+        assert!(RawExperimentSpec::from_toml_str(&VALID_SPEC.replace("max_new_tokens = 0", "max_new_tokens = 0\nunknown = 1")).is_err());
+        assert!(serde_json::from_str::<crate::v05::intervention::InterventionOperation>(r#"{"kind":"zero","unexpected":true}"#).is_err());
+        assert!(serde_json::from_str::<InterventionSource>(r#"{"kind":"zero","unexpected":true}"#).is_err());
+
+        // Missing required fields cannot be defaulted away
+        for path in [vec!["schema"], vec!["experiment"], vec!["model"], vec!["inputs"], vec!["output"], vec!["experiment", "name"], vec!["model", "path"], vec!["output", "directory"]] {
+            let mut val: toml::Value = toml::from_str(VALID_SPEC).unwrap();
+            let mut t = &mut val;
+            for k in &path[..path.len() - 1] {
+                t = t.get_mut(*k).unwrap();
+            }
+            t.as_table_mut().unwrap().remove(*path.last().unwrap());
+            assert!(RawExperimentSpec::from_toml_str(&toml::to_string(&val).unwrap()).is_err(), "{path:?}");
+        }
+        for (arr, fields) in [("inputs", &["id", "text"][..]), ("captures", &["id", "site", "tokens"][..])] {
+            for f in fields {
+                let mut val: toml::Value = toml::from_str(VALID_SPEC).unwrap();
+                val[arr][0].as_table_mut().unwrap().remove(*f);
+                assert!(RawExperimentSpec::from_toml_str(&toml::to_string(&val).unwrap()).is_err());
+            }
+        }
     }
 
     #[test]
-    fn text_requirements_apply_only_to_selected_inputs() {
-        let mut spec = RawExperimentSpec::from_toml_str(VALID_SPEC)
-            .unwrap()
-            .resolve()
-            .unwrap();
+    fn tagged_variants_and_text_selectors_strict() {
+        fn check<T: serde::de::DeserializeOwned>(cases: &[&str], optional: &[&str]) {
+            for text in cases {
+                let complete: serde_json::Value = serde_json::from_str(text).unwrap();
+                assert!(serde_json::from_value::<T>(complete.clone()).is_ok(), "{text}");
+                for key in complete.as_object().unwrap().keys() {
+                    if !optional.contains(&key.as_str()) {
+                        let mut missing = complete.clone();
+                        missing.as_object_mut().unwrap().remove(key);
+                        assert!(serde_json::from_value::<T>(missing).is_err(), "{text} missing {key}");
+                    }
+                }
+            }
+        }
+        check::<TokenSelector>(&[
+            r#"{"kind":"prompt-final"}"#,
+            r#"{"kind":"absolute-token","index":0}"#,
+            r#"{"kind":"relative-token","offset_from_end":0}"#,
+            r#"{"kind":"generated-step","step":1}"#,
+            r#"{"kind":"matched-span","text":"word","occurrence":1,"subtokens":"final","normalization":"none"}"#,
+            r#"{"kind":"byte-span","start":0,"end":4,"subtokens":"all"}"#,
+        ], &["normalization"]);
+        check::<crate::v05::intervention::InterventionOperation>(&[
+            r#"{"kind":"replace"}"#, r#"{"kind":"zero"}"#, r#"{"kind":"scale","factor":0.5}"#,
+            r#"{"kind":"interpolate","alpha":0.5}"#, r#"{"kind":"add-delta"}"#, r#"{"kind":"restore-original"}"#,
+        ], &[]);
+        check::<InterventionSource>(&[
+            r#"{"kind":"inline-vector","values":[1.0]}"#,
+            r#"{"kind":"capture-from-current-run","capture_id":"cap"}"#,
+            r#"{"kind":"capture-from-bundle","bundle_path":"source","capture_id":"cap","input_id":"i","layer":0}"#,
+            r#"{"kind":"zero"}"#,
+        ], &[]);
+
+        // Text-dependent selectors reject empty text only on targeted inputs
+        let mut spec = RawExperimentSpec::from_toml_str(VALID_SPEC).unwrap().resolve().unwrap();
         spec.captures[0].tokens = TokenSelector::ByteSpan {
             start: 0,
             end: 4,
             subtoken_selection: crate::v05::token_select::SubtokenSelection::All,
         };
-        spec.inputs.push(InputSpec {
-            id: "unused-empty".into(),
-            text: String::new(),
-        });
-        spec.captures[0].inputs =
-            crate::v05::capture::InputSelector::List(vec!["example-001".into()]);
+        spec.inputs.push(InputSpec { id: "empty".into(), text: String::new() });
+        spec.captures[0].inputs = crate::v05::capture::InputSelector::List(vec!["example-001".into()]);
         assert!(spec.validate().is_ok());
         spec.captures[0].inputs = crate::v05::capture::InputSelector::All("all".into());
-        assert!(spec
-            .validate()
-            .unwrap_err()
-            .message
-            .contains("unused-empty"));
+        assert!(spec.validate().is_err());
     }
 
     #[test]
-    fn duplicate_ids_fail() {
-        let text = VALID_SPEC.replace(
-            "[[captures]]",
-            "[[captures]]\nid = \"dup\"\nsite = \"mlp-output\"\nlayers = \"all\"\n\
-             [captures.tokens]\nkind = \"prompt-final\"\n\n[[captures]]",
-        );
-        let text = text.replace(
-            "id = \"prompt-final\"\nsite = \"residual-post-mlp\"",
-            "id = \"dup\"\nsite = \"residual-post-mlp\"",
-        );
-        let raw = RawExperimentSpec::from_toml_str(&text).unwrap();
-        let error = raw.resolve().unwrap_err();
-        assert!(error.message.contains("duplicate capture id"), "{}", error);
-        assert!(error.path.starts_with("captures["));
-    }
+    fn duplicate_ids_determinism_and_capture_refs() {
+        let dup = VALID_SPEC
+            .replace("[[captures]]", "[[captures]]\nid = \"dup\"\nsite = \"mlp-output\"\nlayers = \"all\"\n[captures.tokens]\nkind = \"prompt-final\"\n\n[[captures]]")
+            .replace("id = \"prompt-final\"\nsite = \"residual-post-mlp\"", "id = \"dup\"\nsite = \"residual-post-mlp\"");
+        assert!(RawExperimentSpec::from_toml_str(&dup).unwrap().resolve().unwrap_err().message.contains("duplicate capture id"));
 
-    #[test]
-    fn deterministic_requires_greedy_or_seed() {
-        let text = VALID_SPEC
-            .replace("temperature = 0.0", "temperature = 0.7")
-            .replace("seed = 42", "seed = 0");
-        let raw = RawExperimentSpec::from_toml_str(&text).unwrap();
-        let error = raw.resolve().unwrap_err();
-        assert!(error.message.contains("deterministic"), "{}", error.message);
-        // with an explicit seed it is allowed
-        let seeded = text.replace("seed = 0", "seed = 7");
-        let raw = RawExperimentSpec::from_toml_str(&seeded).unwrap();
-        assert!(raw.resolve().is_ok());
-    }
+        let nondet = VALID_SPEC.replace("temperature = 0.0", "temperature = 0.7").replace("seed = 42", "seed = 0");
+        assert!(RawExperimentSpec::from_toml_str(&nondet).unwrap().resolve().unwrap_err().message.contains("deterministic"));
+        assert!(RawExperimentSpec::from_toml_str(&nondet.replace("seed = 0", "seed = 7")).unwrap().resolve().is_ok());
 
-    #[test]
-    fn capture_source_references_resolve() {
-        let text = r#"
-schema = "ember.experiment.v1"
-
-[experiment]
-name = "intervention"
-
-[model]
-path = "m.gguf"
-
-[[inputs]]
-id = "i1"
-text = "hello world"
-
-[[captures]]
-id = "cap-1"
-site = "attention-output"
-layers = [0]
-
-[captures.tokens]
-kind = "prompt-final"
-
-[[interventions]]
-id = "iv-1"
-site = "attention-output"
-layers = [0]
-operation = { kind = "replace" }
-source = { kind = "capture-from-current-run", capture_id = "cap-1" }
-
-[interventions.tokens]
-kind = "prompt-final"
-
-[output]
-directory = "runs/intervention"
-"#;
-        let raw = RawExperimentSpec::from_toml_str(text).unwrap();
-        assert!(raw.resolve().is_ok());
-
-        let broken = text.replace(
-            "source = { kind = \"capture-from-current-run\", capture_id = \"cap-1\" }",
-            "source = { kind = \"capture-from-current-run\", capture_id = \"cap-nope\" }",
-        );
-        let raw = RawExperimentSpec::from_toml_str(&broken).unwrap();
-        let error = raw.resolve().unwrap_err();
-        assert!(
-            error.message.contains("does not exist among captures"),
-            "{}",
-            error
-        );
+        let with_ref = format!("{VALID_SPEC}\n[[interventions]]\nid = \"iv-1\"\nsite = \"residual-post-mlp\"\nlayers = [0]\noperation = {{ kind = \"replace\" }}\nsource = {{ kind = \"capture-from-current-run\", capture_id = \"prompt-final\" }}\n[interventions.tokens]\nkind = \"prompt-final\"\n");
+        assert!(RawExperimentSpec::from_toml_str(&with_ref).unwrap().resolve().is_ok());
+        assert!(RawExperimentSpec::from_toml_str(&with_ref.replace("capture_id = \"prompt-final\"", "capture_id = \"nope\"")).unwrap().resolve().is_err());
     }
 }

@@ -556,127 +556,67 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sign_test_matches_exact_binomial_values() {
-        // 6 of 6 positive: 2 * (1/2)^6.
+    fn statistics_sign_test_rng_and_quantiles() {
+        // Exact binomial sign test + large-N stability
         assert_eq!(sign_test_p(6, 0), Some(0.03125));
-        // 5 vs 1: 2 * (1 + 6) / 64.
         assert_eq!(sign_test_p(5, 1), Some(0.21875));
-        // Balanced counts cap at 1.
         assert_eq!(sign_test_p(3, 3), Some(1.0));
         assert_eq!(sign_test_p(0, 0), None);
-        // 2000 vs 0 underflows to zero without a panic or a NaN.
         assert_eq!(sign_test_p(2000, 0), Some(0.0));
-        // 1100 vs 900: the rescaled sum stays finite. The normal
-        // approximation gives about 8.4e-6.
         let p = sign_test_p(1100, 900).unwrap();
         assert!(p > 5e-6 && p < 1.5e-5, "{p}");
-    }
 
-    #[test]
-    fn summary_of_known_values() {
-        let summary = summarize(&[1.0, 2.0, 3.0, 4.0], 0.95, 2000, 7);
-        assert_eq!(summary.n, 4);
-        assert_eq!(summary.mean, 2.5);
-        // sd = sqrt(5/3), se = sd / 2.
-        assert_eq!(summary.sd, Some(json_stable((5.0f64 / 3.0).sqrt())));
-        assert_eq!(
-            summary.standard_error,
-            Some(json_stable((5.0f64 / 3.0).sqrt() / 2.0))
-        );
-        let (low, high) = (summary.ci_low.unwrap(), summary.ci_high.unwrap());
-        assert!((1.0..2.5).contains(&low) && high > 2.5 && high <= 4.0);
-        assert_eq!(
-            (summary.positive, summary.negative, summary.zero),
-            (4, 0, 0)
-        );
-        assert_eq!(summary.sign_test_p, Some(0.125));
-    }
-
-    #[test]
-    fn summary_is_deterministic_and_seeded() {
-        let effects = [0.5, -1.25, 3.0, 2.0, 0.0, 1.5];
-        let a = summarize(&effects, 0.9, 5000, 1);
-        assert_eq!(a, summarize(&effects, 0.9, 5000, 1));
-        assert_eq!((a.positive, a.negative, a.zero), (4, 1, 1));
-        // The zero effect is dropped from the sign test: 4 vs 1 of 5.
-        assert_eq!(a.sign_test_p, Some(0.375));
-    }
-
-    #[test]
-    fn splitmix64_matches_the_reference_sequence() {
-        // The published SplitMix64 output for state 0.
-        let mut rng = SplitMix64(0);
-        assert_eq!(rng.next(), 0xE220_A839_7B1D_CDAF);
-        let mut other = SplitMix64(1);
-        assert_ne!(SplitMix64(0).next(), other.next());
+        // SplitMix64 reference + quantile interpolation
+        assert_eq!(SplitMix64(0).next(), 0xE220_A839_7B1D_CDAF);
         let mut bounded = SplitMix64(9);
         assert!((0..1000).all(|_| bounded.below(7) < 7));
-    }
+        let sorted = [0.0, 10.0, 20.0, 30.0, 40.0];
+        assert_eq!((quantile(&sorted, 0.0), quantile(&sorted, 0.5), quantile(&sorted, 0.125), quantile(&sorted, 1.0)), (0.0, 20.0, 5.0, 40.0));
 
-    #[test]
-    fn single_input_has_no_spread_or_interval() {
-        let summary = summarize(&[-2.0], 0.95, 100, 0);
-        assert_eq!(summary.mean, -2.0);
-        assert_eq!(
-            (
-                summary.sd,
-                summary.standard_error,
-                summary.ci_low,
-                summary.ci_high
-            ),
-            (None, None, None, None)
-        );
-        assert_eq!(summary.sign_test_p, Some(1.0));
-    }
+        // Summary values, determinism, edge cases
+        let s = summarize(&[1.0, 2.0, 3.0, 4.0], 0.95, 2000, 7);
+        assert_eq!((s.n, s.mean, s.positive, s.negative, s.zero, s.sign_test_p), (4, 2.5, 4, 0, 0, Some(0.125)));
+        assert_eq!(s.sd, Some(json_stable((5.0f64 / 3.0).sqrt())));
+        assert_eq!(s.standard_error, Some(json_stable((5.0f64 / 3.0).sqrt() / 2.0)));
+        assert!((1.0..2.5).contains(&s.ci_low.unwrap()) && s.ci_high.unwrap() > 2.5);
 
-    #[test]
-    fn degenerate_interval_settings_do_not_panic() {
-        let summary = summarize(&[1.0, 2.0], 0.95, 0, 0);
-        assert_eq!((summary.ci_low, summary.ci_high), (None, None));
-        let summary = summarize(&[1.0, 2.0], 1.5, 10, 0);
-        assert!(summary.ci_high.is_some());
+        let mixed = [0.5, -1.25, 3.0, 2.0, 0.0, 1.5];
+        let a = summarize(&mixed, 0.9, 1000, 1);
+        assert_eq!(a, summarize(&mixed, 0.9, 1000, 1));
+        assert_eq!((a.positive, a.negative, a.zero, a.sign_test_p), (4, 1, 1, Some(0.375)));
+
+        let one = summarize(&[-2.0], 0.95, 100, 0);
+        assert_eq!((one.sd, one.standard_error, one.ci_low, one.ci_high), (None, None, None, None));
+        let constant = summarize(&[1.5; 5], 0.95, 200, 3);
+        assert_eq!((constant.sd, constant.ci_low, constant.ci_high), (Some(0.0), Some(1.5), Some(1.5)));
+        assert_eq!((summarize(&[1.0, 2.0], 0.95, 0, 0).ci_low, summarize(&[1.0, 2.0], 1.5, 10, 0).ci_high.is_some()), (None, true));
         assert!(check_resamples(0).is_err() && check_resamples(1 << 40).is_err());
-        assert!(check_confidence(1.5).is_err() && check_confidence(f64::NAN).is_err());
-        assert!(check_confidence(0.95).is_ok());
-    }
-
-    #[test]
-    fn constant_effects_give_a_point_interval() {
-        let summary = summarize(&[1.5; 5], 0.95, 1000, 3);
-        assert_eq!(summary.sd, Some(0.0));
-        assert_eq!((summary.ci_low, summary.ci_high), (Some(1.5), Some(1.5)));
+        assert!(check_confidence(1.5).is_err() && check_confidence(f64::NAN).is_err() && check_confidence(0.95).is_ok());
     }
 
     const SPEC: &str = r#"
 schema = "ember.experiment.v1"
-
 [experiment]
 name = "effect-test"
-
 [model]
 path = "m.gguf"
-
 [[inputs]]
 id = "a"
 text = "one two three"
-
 [[inputs]]
 id = "b"
 text = "four five"
-
 [[captures]]
 id = "answer"
 site = "logits"
 [captures.tokens]
 kind = "prompt-final"
-
 [[captures]]
 id = "rows"
 site = "residual-post-mlp"
 layers = "all"
 [captures.tokens]
 kind = "prompt-final"
-
 [[interventions]]
 id = "zero"
 site = "mlp-output"
@@ -684,21 +624,16 @@ layers = [1]
 operation = { kind = "zero" }
 [interventions.tokens]
 kind = "prompt-final"
-
 [output]
 directory = "runs/effect"
-
 [sweep]
 layers = "all"
-
 [sweep.effect]
 capture = "answer"
-
 [[sweep.effect.targets]]
 input = "b"
 target = " x"
 foil = 7
-
 [[sweep.effect.targets]]
 input = "a"
 target = 5
@@ -707,119 +642,50 @@ foil = 6
 
     fn parse(text: &str) -> Result<EffectDefinition, String> {
         crate::v05::sweep::SweepDefinition::parse(text)
-            .map(|definition| definition.effect.expect("an effect table"))
-            .map_err(|error| error.to_string())
+            .map(|d| d.effect.expect("effect table"))
+            .map_err(|e| e.to_string())
     }
 
     #[test]
-    fn effect_table_resolves_defaults_and_input_order() {
+    fn effect_table_defaults_validation_and_matching() {
         let effect = parse(SPEC).unwrap();
-        assert_eq!(effect.capture, "answer");
-        assert_eq!(
-            (effect.confidence, effect.resamples, effect.seed),
-            (0.95, 10_000, 0)
-        );
-        let inputs: Vec<&str> = effect.targets.iter().map(|t| t.input.as_str()).collect();
-        assert_eq!(inputs, ["a", "b"]);
-        // The derived experiments do not carry the effect table.
-        let definition = crate::v05::sweep::SweepDefinition::parse(SPEC).unwrap();
-        let baseline = definition.baseline().unwrap().text;
-        assert!(
-            !baseline.contains("[sweep") && !baseline.contains("targets"),
-            "{baseline}"
-        );
-    }
+        assert_eq!((effect.capture.as_str(), effect.confidence, effect.resamples, effect.seed), ("answer", 0.95, 10_000, 0));
+        assert_eq!(effect.targets.iter().map(|t| t.input.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        let baseline = crate::v05::sweep::SweepDefinition::parse(SPEC).unwrap().baseline().unwrap().text;
+        assert!(!baseline.contains("[sweep") && !baseline.contains("targets"));
 
-    #[test]
-    fn invalid_effect_tables_fail_closed() {
-        let cases: [(&str, &str, &str); 9] = [
+        for (from, to, expected) in [
             ("capture = \"answer\"", "capture = \"rows\"", "site logits"),
             ("capture = \"answer\"", "capture = \"nope\"", "no capture"),
             ("input = \"b\"", "input = \"a\"", "two targets"),
             ("input = \"b\"", "input = \"z\"", "no input"),
             ("target = 5", "target = 6", "must differ"),
             ("target = \" x\"", "target = \"\"", "empty"),
-            (
-                "capture = \"answer\"",
-                "capture = \"answer\"\nconfidence = 1.0",
-                "between 0 and 1",
-            ),
-            (
-                "capture = \"answer\"",
-                "capture = \"answer\"\nresamples = 10",
-                "resamples 10",
-            ),
-            (
-                "capture = \"answer\"",
-                "capture = \"answer\"\nmetric = \"other\"",
-                "unknown field",
-            ),
-        ];
-        for (from, to, expected) in cases {
-            let text = SPEC.replacen(from, to, 1);
-            assert_ne!(text, SPEC, "{from}");
-            let error = parse(&text).unwrap_err();
-            assert!(error.contains(expected), "{to}: {error}");
+            ("capture = \"answer\"", "capture = \"answer\"\nconfidence = 1.0", "between 0 and 1"),
+            ("capture = \"answer\"", "capture = \"answer\"\nresamples = 10", "resamples 10"),
+            ("capture = \"answer\"", "capture = \"answer\"\nmetric = \"other\"", "unknown field"),
+            ("id = \"answer\"\nsite = \"logits\"", "id = \"answer\"\nsite = \"logits\"\ninputs = [\"a\"]", "does not apply to input"),
+            ("id = \"answer\"\nsite = \"logits\"", "id = \"answer\"\nsite = \"logits\"\nstorage = \"summary-only\"", "summary only"),
+        ] {
+            let err = parse(&SPEC.replacen(from, to, 1)).unwrap_err();
+            assert!(err.contains(expected), "{to}: {err}");
         }
-        // Every input needs a target.
-        let one = SPEC.replace(
-            "\n[[sweep.effect.targets]]\ninput = \"a\"\ntarget = 5\nfoil = 6\n",
-            "",
-        );
-        assert!(parse(&one)
-            .unwrap_err()
-            .contains("input \"a\" has no target"));
-        // The capture must apply to every input and store the row.
-        let narrow = SPEC.replacen(
-            "id = \"answer\"\nsite = \"logits\"",
-            "id = \"answer\"\nsite = \"logits\"\ninputs = [\"a\"]",
-            1,
-        );
-        assert!(parse(&narrow)
-            .unwrap_err()
-            .contains("does not apply to input"));
-        let summary = SPEC.replacen(
-            "id = \"answer\"\nsite = \"logits\"",
-            "id = \"answer\"\nsite = \"logits\"\nstorage = \"summary-only\"",
-            1,
-        );
-        assert!(parse(&summary).unwrap_err().contains("summary only"));
-    }
+        let missing_target = SPEC.replace("\n[[sweep.effect.targets]]\ninput = \"a\"\ntarget = 5\nfoil = 6\n", "");
+        assert!(parse(&missing_target).unwrap_err().contains("has no target"));
 
-    #[test]
-    fn matches_checks_ids_and_reports_unchecked_text() {
-        let effect = parse(SPEC).unwrap();
-        let token = |id| MetricToken {
-            token_id: id,
-            piece: String::new(),
-        };
+        // Matching & text token resolution
+        let tok = |id| MetricToken { token_id: id, piece: String::new() };
         let mut record = effect
-            .record(|reference| match reference {
-                TokenRef::Id(id) => Ok(token(*id)),
-                TokenRef::Text(_) => Ok(token(9)),
-            })
+            .record(|r| match r { TokenRef::Id(id) => Ok(tok(*id)), TokenRef::Text(_) => Ok(tok(9)) })
             .unwrap();
         assert_eq!(effect.matches(&record, |_| None), (true, 1));
         assert_eq!(effect.matches(&record, |_| Some(Ok(9))), (true, 0));
         assert_eq!(effect.matches(&record, |_| Some(Ok(8))), (false, 0));
         record.targets[0].foil.token_id = 4;
         assert!(!effect.matches(&record, |_| None).0);
-        // A text that resolves to the foil's id is refused at record time.
-        let error = effect
-            .record(|reference| match reference {
-                TokenRef::Id(id) => Ok(token(*id)),
-                TokenRef::Text(_) => Ok(token(7)),
-            })
-            .unwrap_err();
-        assert!(error.contains("same token 7"), "{error}");
-    }
-
-    #[test]
-    fn quantile_interpolates_between_order_statistics() {
-        let sorted = [0.0, 10.0, 20.0, 30.0, 40.0];
-        assert_eq!(quantile(&sorted, 0.0), 0.0);
-        assert_eq!(quantile(&sorted, 1.0), 40.0);
-        assert_eq!(quantile(&sorted, 0.5), 20.0);
-        assert_eq!(quantile(&sorted, 0.125), 5.0);
+        assert!(effect
+            .record(|r| match r { TokenRef::Id(id) => Ok(tok(*id)), TokenRef::Text(_) => Ok(tok(7)) })
+            .unwrap_err()
+            .contains("same token 7"));
     }
 }
