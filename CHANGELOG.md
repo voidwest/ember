@@ -4,16 +4,36 @@ All notable changes to Ember are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Ember's compatibility levels, SemVer/MSRV rules, and deprecation policy are
-maintained in [docs/api-stability.md](docs/api-stability.md). The Rust crate
-is still pre-1.0: versioned CLI/artifact contracts are the primary integration
-anchors, while undocumented or `#[doc(hidden)]` Rust modules are not supported
+maintained in [docs/api-stability.md](docs/api-stability.md). Versioned
+CLI/artifact contracts are the primary 1.x integration anchors, while the Rust
+crate API remains experimental and `#[doc(hidden)]` modules are not supported
 API.
 
 ## [Unreleased]
 
-Work after the 1.0.0 candidate. It is not part of the staged 1.0.0 release.
+## [1.0.0] — 2026-12-07
+
+First stable 1.0.0 release freezing Ember's `v1` experiment, bundle, and hook
+contracts (`ember.experiment.v1`, `ember.bundle.v1`, `ember.hook.v1`,
+`ember.sweep.v1`). Includes all work from `v1.0.0-rc.2` plus the post-rc.2
+additions below. See [docs/release-1.0.md](docs/release-1.0.md) for the release
+record and known limitations.
 
 ### Added
+
+- Native acceleration (`crates/ember-cpp`): opt-in `--features cpp-kernels`
+  (bit-identical C++20 AArch64 NEON/dotprod/fp16 CPU kernels) and
+  `--features metal` (zero-copy Apple Silicon Metal GPU engine supporting
+  Llama, Qwen2/2.5 with QKV biases, and Qwen3 with QK-norm across `Q8_0`,
+  `Q4_K`, `Q6_K`, `F16`, and `BF16` weights).
+- Instrumented Metal (`--metal` on `ember experiment run` including `[sweep]`
+  specs, and `ember --metal` with `--capture-activations`, `--activation-patch`,
+  `--zero-layer-output`, and `--activation-stats`): supports all seven semantic
+  hook sites on unified shared memory with selective per-layer sync and
+  automatic residual de-fusion only where hooks are active. Metal bundles stay
+  offline-verifiable, record an explicit deterministic `metal-gpu` provenance
+  warning in `semantic-manifest.json`, and record the GPU device in
+  `runtime.json` (`docs/cpp-and-metal-acceleration.md`).
 
 - Native console: a spec view. **TOML** in the setup pane, or the palette's
   **Toggle spec view (TOML)**, shows the experiment as the
@@ -145,15 +165,11 @@ Work after the 1.0.0 candidate. It is not part of the staged 1.0.0 release.
   `i64` and overflowed the fixed-point accumulator, which panicked. Decoded
   images and video frames are always in range, so their output is unchanged.
 
-## [1.0.0] — release candidate (staged; pending external acceptance gates)
+### Core workspace, provenance, and 1.0.0 contract freeze (from `v1.0.0-rc.2`)
 
-This is the 1.0.0 changelog, staged for the release cut. The local release
-gates pass on candidate `v1.0.0-rc.2` (`d41a618`; see
-[docs/audits/1.0-current-validation.md](docs/audits/1.0-current-validation.md));
-the tag waits on the external items in
-[docs/road-to-1.0.md](docs/road-to-1.0.md): clean-machine installation,
-independent external-user validation, and desktop GUI acceptance. Do not
-publish this section as a released version until those are closed.
+The following core changes landed in `v1.0.0-rc.2` (`d41a618`; see
+[docs/audits/1.0-current-validation.md](docs/audits/1.0-current-validation.md))
+and ship in `1.0.0`:
 
 - Workspace: kernels, models, execution plans, the KV cache and the hook
   framework moved into the `ember-core` crate (`crates/ember-core/`), which

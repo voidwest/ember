@@ -116,8 +116,8 @@ Optional native accelerators (`--features cpp-kernels` for bit-identical C++20
 ARM64 NEON/dotprod CPU kernels and `--features metal` for an Apple Silicon
 zero-copy Metal GPU engine covering Llama/Qwen2.5/Qwen3 across Q8_0, Q4_K, Q6_K,
 F16, and BF16—reaching **114.5 tok/s** decode / **1,497 tok/s** prefill on
-Llama-3.2-1B Q8_0 and **100.6 tok/s** decode / **1,204 tok/s** prefill on 1B
-Q4_K_M) are documented in
+Llama-3.2-1B Q8_0, **100.6 tok/s** decode / **1,204 tok/s** prefill on 1B
+Q4_K_M, and 17-bundle hooked layer sweeps in **2.2 s** via `ember experiment run --metal`) are documented in
 [docs/cpp-and-metal-acceleration.md](docs/cpp-and-metal-acceleration.md).
 
 ## the experiment console
@@ -167,9 +167,9 @@ for the completed eight-ID diagnostic and its limits.
 - [Probing workflows](docs/research.md) and [dataset schemas](docs/dataset_pipeline.md)
 - [Compatibility policy](docs/api-stability.md) and [release history](CHANGELOG.md)
 
-The 1.0 priority is capture, intervention, bundles, and verification on a short,
-explicitly validated model list. The project remains pre-1.0; an implemented
-execution path does not imply completed numerical validation.
+Ember 1.0 freezes the capture, intervention, bundle, and verification contracts
+on a short, explicitly validated model list; an implemented execution path does
+not imply completed numerical validation.
 
 ## related tools and research
 

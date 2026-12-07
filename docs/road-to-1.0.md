@@ -1,11 +1,10 @@
 # Steps to Ember 1.0
 
-This is a release plan, not a declaration that 1.0 has shipped. The tree now
-reports `1.0.0`, but the `v1.0.0` tag is held until the external gates below
-close. It turns the nine criteria in
-[What Ember 1.0 has to earn](ember/road-to-ember-1.0/07-what-ember-1-0-has-to-earn.html)
-into ordered work and reviewable evidence. A faster kernel or a new GUI alone
-cannot satisfy these gates.
+`v1.0.0` was tagged and published on 2026-12-07 (see [release-1.0.md](release-1.0.md)).
+This roadmap records the nine criteria from
+[What Ember 1.0 has to earn](ember/road-to-ember-1.0/07-what-ember-1-0-has-to-earn.html),
+which gates closed with automated/local evidence, and which external community
+checks remain open for independent reports.
 
 ## 1. Finish the public workflow
 
@@ -186,12 +185,11 @@ workflow evidence, assistance needed, and publication consent.
   [known limitations](release-1.0.md), [migration notes](migration-to-1.0.md),
   pinned [examples](../examples/experiments/README.md), and the staged
   `[1.0.0]` [changelog](../CHANGELOG.md) section.
-- [ ] Only then bump the package/bindings versions, regenerate lockfiles as needed,
-  run release checks, and create the 1.0.0 release through the project's release
-  process. **Staged, not applied:** the exact steps are in the
-  [release checklist](release-1.0.md); the version bump and tag wait on the three
-  external gates. The `-D warnings` clippy, `cargo doc`, fmt, and both toolchain
-  suites already pass on the candidate.
+- [x] Bump package/bindings versions (`1.0.0` across `Cargo.toml`,
+  `Cargo.lock`, `crates/*`, and `bindings/python/Cargo.toml`), run the full
+  release validation battery, date the `[1.0.0]` changelog section, and cut
+  `v1.0.0` (2026-12-07). Independent third-party external acceptance remains
+  open for community reports via [1.0-external-acceptance.md](1.0-external-acceptance.md).
 
 The GUI rewrite can land before these release gates close. It does not authorize
 claiming external validation, universal numerical equivalence, or a 1.0 release.

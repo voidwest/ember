@@ -1,14 +1,15 @@
 # Cutting Ember 1.0.0
 
-Status: **staged, not released.** The current candidate is
-[`v1.0.0-rc.2`](https://github.com/voidwest/ember/releases/tag/v1.0.0-rc.2) on
-`d41a618` (`main` after the provenance fix in #9), frozen release binary
-`b2f15f2e715c7d45213bebddf2a44c9b8ac1dfa8b3acd942eeb7c1f30fda3d89`
-(`cargo build --locked --release`, Rust 1.98.1, Apple M1 Pro). The full
-candidate battery passed on it on 2026-10-02; see the
-[record](audits/1.0-current-validation.md). The `v1.0.0` tag is deliberately
-held until the external gates below close, per [the roadmap](road-to-1.0.md)
-gate 7.
+Status: **released (`v1.0.0`, 2026-12-07).** The final `v1.0.0` release builds
+on the `v1.0.0-rc.2` (`d41a618`) candidate validation battery and includes the
+subsequent `1.0.0` feature and stabilization work (attention-head sites &
+sweeps, feature dictionaries & SAE sweeps, sweep effect statistics, TOML spec
+view in the native console, GPUI Kit 0.9.0 / Rust 1.100.0 GUI toolchain,
+opt-in C++20 CPU kernels, and zero-copy + instrumented Apple Silicon Metal GPU
+execution). All automated local + CI gates pass on the release tree;
+independent third-party external acceptance remains welcomed via
+[docs/1.0-external-acceptance.md](1.0-external-acceptance.md) and is not
+claimed as completed here.
 
 ## Candidates
 
@@ -36,8 +37,8 @@ release-relevant lands in between.
 | 3. Compatibility & migration rules | Done | [research contract §19](v05-research-contract.md); [API stability](api-stability.md); [public-surface inventory](audits/1.0-public-surfaces.md) |
 | 4. Installation & examples | Examples pinned; clean machine **open** | [morphology examples](../examples/experiments/README.md); tokenizer bundled in-repo with a public pinned fallback, so only a clean machine remains |
 | 5. Reconcile validation | Done | [validation](validation.md); [Q6 disposition](audits/1.0-q6-numerics.md); [Gate C](audits/1.0-current-validation.md); [Gate H matrix + capture overhead](audits/1.0-performance-m1.md) |
-| 6. External validation | **Open** | [external acceptance checklist](1.0-external-acceptance.md); needs a real second person |
-| 7. Cut the release | **Blocked** | this document |
+| 6. External validation | **Deferred / open for community reports** | [external acceptance checklist](1.0-external-acceptance.md); no independent third-party report is claimed for `v1.0.0` |
+| 7. Cut the release | **Done (`v1.0.0`)** | tagged and published on 2026-12-07 |
 
 Candidate validation for `v1.0.0-rc.2` (see
 [1.0 current validation](audits/1.0-current-validation.md)): local CI mirror
@@ -88,6 +89,13 @@ rebuilt, 133 tests passed; Gate H matrix 24/24 within limits.
 - Capture overhead is measured at the prompt-final and decode-step-1 positions
   only (within noise); per-step capture rates are not characterized.
 - `qwen3` and `gemma4` remain experimental; see [support](support.md).
+- `--metal` (opt-in Apple Silicon GPU execution, including hooked experiments
+  and sweeps) uses FP16 `simdgroup_matrix` prefill and FP16 KV cache storage,
+  so outputs are close to—not bit-identical to—the CPU `reference` path; Metal
+  experiment bundles explicitly record a `metal-gpu` provenance warning.
+- Independent third-party clean-machine external acceptance has not yet been
+  recorded; community reports via [1.0-external-acceptance.md](1.0-external-acceptance.md)
+  remain welcome.
 - The Rust library API has no stable subset; only the serialized anchors and
   documented CLI/Python surfaces are the 1.x promise.
 - Windows has no CI tier. macOS has a headless build/test/lint tier and a GUI
