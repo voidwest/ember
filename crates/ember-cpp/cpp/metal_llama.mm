@@ -221,6 +221,37 @@ struct EmberMetalLlamaEngine {
     id<MTLBuffer> buf_arg_idx = nil;
     id<MTLBuffer> buf_arg_nf = nil;
     id<MTLBuffer> buf_arg_out = nil;
+    // Lazily allocated shared staging buffer used only by hooked forward passes.
+    id<MTLBuffer> buf_hook_tmp = nil;
+    uint64_t hook_tmp_bytes = 0;
+
+    bool ensure_hook_staging(uint64_t min_bytes, std::string& err) {
+        if (buf_hook_tmp != nil && hook_tmp_bytes >= min_bytes) {
+            return true;
+        }
+        uint64_t alloc_bytes = std::max<uint64_t>(min_bytes, 4096u);
+        buf_hook_tmp = [device newBufferWithLength:alloc_bytes options:MTLResourceStorageModeShared];
+        if (buf_hook_tmp == nil) {
+            err = "failed to allocate Metal hook staging buffer";
+            return false;
+        }
+        hook_tmp_bytes = alloc_bytes;
+        return true;
+    }
+
+    void encode_add_inplace(
+        id<MTLComputeCommandEncoder> enc,
+        id<MTLBuffer> dst,
+        id<MTLBuffer> src,
+        uint32_t len
+    ) {
+        [enc setComputePipelineState:pso_add_inplace];
+        [enc setBuffer:dst offset:0 atIndex:0];
+        [enc setBuffer:src offset:0 atIndex:1];
+        [enc setBytes:&len length:sizeof(len) atIndex:2];
+        [enc dispatchThreads:MTLSizeMake(len, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(std::min(len, 256u), 1, 1)];
+    }
 
     bool ensure_scratch(uint32_t n_tokens, std::string& err) {
         if (n_tokens <= scratch_tokens && buf_x != nil) {
@@ -433,6 +464,290 @@ struct EmberMetalLlamaEngine {
         encode_bias_if_present(enc, output_buf, w, M);
     }
 
+    void encode_embed(
+        id<MTLComputeCommandEncoder> enc,
+        uint32_t n_tokens,
+        id<MTLBuffer> tok_buf,
+        uint64_t tok_offset
+    ) {
+        EmbedParams ep{embed_tokens.offset, n_tokens, embed_dim};
+        id<MTLComputePipelineState> emb_pso = pso_embed;
+        if (embed_tokens.dtype == EMBER_METAL_DTYPE_Q4_K) emb_pso = pso_embed_q4_k;
+        else if (embed_tokens.dtype == EMBER_METAL_DTYPE_Q6_K) emb_pso = pso_embed_q6_k;
+        else if (embed_tokens.dtype == EMBER_METAL_DTYPE_F16) emb_pso = pso_embed_f16;
+        else if (embed_tokens.dtype == EMBER_METAL_DTYPE_BF16) emb_pso = pso_embed_bf16;
+        [enc setComputePipelineState:emb_pso];
+        [enc setBuffer:tok_buf offset:tok_offset atIndex:0];
+        [enc setBuffer:embed_tokens.buffer offset:0 atIndex:1];
+        [enc setBuffer:buf_x offset:0 atIndex:2];
+        [enc setBytes:&ep length:sizeof(ep) atIndex:3];
+        [enc dispatchThreads:MTLSizeMake(embed_dim, n_tokens, 1)
+            threadsPerThreadgroup:MTLSizeMake(std::min(embed_dim, 256u), 1, 1)];
+    }
+
+    // Encode pre-attention RMSNorm, QKV projections, optional QK-norm, RoPE+KV
+    // store, and causal GQA FlashAttention into `buf_attn` (`[n_tokens, q_dim]`).
+    void encode_layer_to_attention_heads(
+        id<MTLComputeCommandEncoder> enc,
+        uint32_t l,
+        uint32_t n_tokens,
+        uint32_t start_pos
+    ) {
+        const MetalLayerBuffers& layer = layers[l];
+        const uint32_t q_dim = n_heads * head_dim;
+        const uint32_t kv_dim = n_kv_heads * head_dim;
+        const uint32_t half_head = head_dim / 2u;
+        const float attn_scale = 1.0f / std::sqrt(float(head_dim));
+        const bool is_d64 = (head_dim == 64u);
+        const bool is_d128 = (head_dim == 128u);
+
+        // Pre-attention RMSNorm
+        {
+            RmsNormParams rp{n_tokens, embed_dim, layer.norm_eps};
+            [enc setComputePipelineState:pso_rms_norm];
+            [enc setBuffer:buf_x offset:0 atIndex:0];
+            [enc setBuffer:layer.attn_norm offset:0 atIndex:1];
+            [enc setBuffer:buf_norm offset:0 atIndex:2];
+            [enc setBytes:&rp length:sizeof(rp) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(n_tokens, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+
+        // Q, K, V projections
+        const bool qkv_all_q8 =
+            (layer.q_proj.dtype == EMBER_METAL_DTYPE_Q8_0) &&
+            (layer.k_proj.dtype == EMBER_METAL_DTYPE_Q8_0) &&
+            (layer.v_proj.dtype == EMBER_METAL_DTYPE_Q8_0);
+        if (n_tokens == 1u && qkv_all_q8 && (q_dim % 2u == 0u) && (kv_dim % 2u == 0u)) {
+            QkvParams qkv{
+                layer.q_proj.offset, layer.k_proj.offset, layer.v_proj.offset,
+                embed_dim, q_dim, kv_dim
+            };
+            [enc setComputePipelineState:pso_matvec_qkv];
+            [enc setBuffer:buf_norm offset:0 atIndex:0];
+            [enc setBuffer:layer.q_proj.buffer offset:0 atIndex:1];
+            [enc setBuffer:layer.k_proj.buffer offset:0 atIndex:2];
+            [enc setBuffer:layer.v_proj.buffer offset:0 atIndex:3];
+            [enc setBuffer:buf_q offset:0 atIndex:4];
+            [enc setBuffer:buf_k offset:0 atIndex:5];
+            [enc setBuffer:buf_v offset:0 atIndex:6];
+            [enc setBytes:&qkv length:sizeof(qkv) atIndex:7];
+            uint32_t tgs = (q_dim + 2u * kv_dim + 1u) / 2u;
+            [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            encode_bias_if_present(enc, buf_q, layer.q_proj, 1u);
+            encode_bias_if_present(enc, buf_k, layer.k_proj, 1u);
+            encode_bias_if_present(enc, buf_v, layer.v_proj, 1u);
+        } else {
+            encode_linear(enc, buf_norm, 0, layer.q_proj, buf_q, n_tokens);
+            encode_linear(enc, buf_norm, 0, layer.k_proj, buf_k, n_tokens);
+            encode_linear(enc, buf_norm, 0, layer.v_proj, buf_v, n_tokens);
+        }
+
+        // Optional Qwen3 QK-norm (BeforeRope)
+        if (qk_norm_order == 1u) {
+            if (layer.q_norm != nil) {
+                HeadRmsNormParams hp{n_tokens, n_heads, head_dim, start_pos, max_context, l, 0u, layer.qk_norm_eps};
+                [enc setComputePipelineState:pso_head_rms_norm];
+                [enc setBuffer:buf_q offset:0 atIndex:0];
+                [enc setBuffer:layer.q_norm offset:0 atIndex:1];
+                [enc setBuffer:kv_k offset:0 atIndex:2];
+                [enc setBytes:&hp length:sizeof(hp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(n_heads, n_tokens, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            }
+            if (layer.k_norm != nil) {
+                HeadRmsNormParams hp{n_tokens, n_kv_heads, head_dim, start_pos, max_context, l, 0u, layer.qk_norm_eps};
+                [enc setComputePipelineState:pso_head_rms_norm];
+                [enc setBuffer:buf_k offset:0 atIndex:0];
+                [enc setBuffer:layer.k_norm offset:0 atIndex:1];
+                [enc setBuffer:kv_k offset:0 atIndex:2];
+                [enc setBytes:&hp length:sizeof(hp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(n_kv_heads, n_tokens, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            }
+        }
+
+        // Fused RoPE + KV cache store (defers K cache write when AfterRope k_norm applies)
+        const bool defer_k_store = (qk_norm_order == 0u) && (layer.k_norm != nil);
+        {
+            RopeKvParams rkp{
+                n_tokens, start_pos, n_heads, n_kv_heads,
+                head_dim, max_context, l, rope_layout,
+                defer_k_store ? 1u : 0u
+            };
+            [enc setComputePipelineState:pso_rope_kv];
+            [enc setBuffer:buf_q offset:0 atIndex:0];
+            [enc setBuffer:buf_k offset:0 atIndex:1];
+            [enc setBuffer:buf_v offset:0 atIndex:2];
+            [enc setBuffer:rope_cos offset:0 atIndex:3];
+            [enc setBuffer:rope_sin offset:0 atIndex:4];
+            [enc setBuffer:kv_k offset:0 atIndex:5];
+            [enc setBuffer:kv_v offset:0 atIndex:6];
+            [enc setBytes:&rkp length:sizeof(rkp) atIndex:7];
+            [enc dispatchThreads:MTLSizeMake(half_head, n_heads, n_tokens)
+                threadsPerThreadgroup:MTLSizeMake(std::min(half_head, 64u), 1, 1)];
+        }
+
+        // Optional Qwen3 QK-norm (AfterRope): K norm also writes directly to kv_k!
+        if (qk_norm_order == 0u) {
+            if (layer.q_norm != nil) {
+                HeadRmsNormParams hp{n_tokens, n_heads, head_dim, start_pos, max_context, l, 0u, layer.qk_norm_eps};
+                [enc setComputePipelineState:pso_head_rms_norm];
+                [enc setBuffer:buf_q offset:0 atIndex:0];
+                [enc setBuffer:layer.q_norm offset:0 atIndex:1];
+                [enc setBuffer:kv_k offset:0 atIndex:2];
+                [enc setBytes:&hp length:sizeof(hp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(n_heads, n_tokens, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            }
+            if (layer.k_norm != nil) {
+                HeadRmsNormParams hp{n_tokens, n_kv_heads, head_dim, start_pos, max_context, l, 1u, layer.qk_norm_eps};
+                [enc setComputePipelineState:pso_head_rms_norm];
+                [enc setBuffer:buf_k offset:0 atIndex:0];
+                [enc setBuffer:layer.k_norm offset:0 atIndex:1];
+                [enc setBuffer:kv_k offset:0 atIndex:2];
+                [enc setBytes:&hp length:sizeof(hp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(n_kv_heads, n_tokens, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            }
+        }
+
+        // Coalesced register-resident GQA causal FlashAttention
+        {
+            AttentionParams ap{
+                n_tokens, start_pos, n_heads, n_kv_heads,
+                head_dim, max_context, l, attn_scale
+            };
+            if (is_d64 && n_tokens == 1u) {
+                [enc setComputePipelineState:pso_attn_decode_d64];
+                [enc setBuffer:buf_q offset:0 atIndex:0];
+                [enc setBuffer:kv_k offset:0 atIndex:1];
+                [enc setBuffer:kv_v offset:0 atIndex:2];
+                [enc setBuffer:buf_attn offset:0 atIndex:3];
+                [enc setBytes:&ap length:sizeof(ap) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(n_heads, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else if (is_d128 && n_tokens == 1u) {
+                [enc setComputePipelineState:pso_attn_decode_d128];
+                [enc setBuffer:buf_q offset:0 atIndex:0];
+                [enc setBuffer:kv_k offset:0 atIndex:1];
+                [enc setBuffer:kv_v offset:0 atIndex:2];
+                [enc setBuffer:buf_attn offset:0 atIndex:3];
+                [enc setBytes:&ap length:sizeof(ap) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(n_heads, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else if (is_d64 && n_tokens >= 16u) {
+                [enc setComputePipelineState:pso_attn_prefill_flash_d64];
+                [enc setBuffer:buf_q offset:0 atIndex:0];
+                [enc setBuffer:kv_k offset:0 atIndex:1];
+                [enc setBuffer:kv_v offset:0 atIndex:2];
+                [enc setBuffer:buf_attn offset:0 atIndex:3];
+                [enc setBytes:&ap length:sizeof(ap) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(n_heads, (n_tokens + 31u) / 32u, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else if (is_d64) {
+                [enc setComputePipelineState:pso_attn_prefill_d64];
+                [enc setBuffer:buf_q offset:0 atIndex:0];
+                [enc setBuffer:kv_k offset:0 atIndex:1];
+                [enc setBuffer:kv_v offset:0 atIndex:2];
+                [enc setBuffer:buf_attn offset:0 atIndex:3];
+                [enc setBytes:&ap length:sizeof(ap) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(n_heads, n_tokens, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            } else {
+                [enc setComputePipelineState:pso_attn_generic];
+                [enc setBuffer:buf_q offset:0 atIndex:0];
+                [enc setBuffer:kv_k offset:0 atIndex:1];
+                [enc setBuffer:kv_v offset:0 atIndex:2];
+                [enc setBuffer:buf_attn offset:0 atIndex:3];
+                [enc setBytes:&ap length:sizeof(ap) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(n_heads, n_tokens, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            }
+        }
+    }
+
+    // Encode pre-MLP RMSNorm + Gate/Up + SiLU*Mul into `buf_gate`, then
+    // `down_proj` either fused into `buf_x` (`add_residual=true`) or standalone
+    // into `buf_proj` (`add_residual=false`, for pre-residual `after-mlp` hooks).
+    void encode_layer_mlp(
+        id<MTLComputeCommandEncoder> enc,
+        uint32_t l,
+        uint32_t n_tokens,
+        bool fuse_residual
+    ) {
+        const MetalLayerBuffers& layer = layers[l];
+        const uint32_t total_inter = n_tokens * inter_dim;
+        id<MTLBuffer> down_dst = fuse_residual ? buf_x : buf_proj;
+
+        // Pre-MLP RMSNorm
+        {
+            RmsNormParams rp{n_tokens, embed_dim, layer.norm_eps};
+            [enc setComputePipelineState:pso_rms_norm];
+            [enc setBuffer:buf_x offset:0 atIndex:0];
+            [enc setBuffer:layer.ffn_norm offset:0 atIndex:1];
+            [enc setBuffer:buf_norm offset:0 atIndex:2];
+            [enc setBytes:&rp length:sizeof(rp) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(n_tokens, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+
+        const bool gu_no_bias = (layer.gate_proj.bias == nil) && (layer.up_proj.bias == nil);
+        const bool gu_both_q8 = gu_no_bias &&
+            (layer.gate_proj.dtype == EMBER_METAL_DTYPE_Q8_0) &&
+            (layer.up_proj.dtype == EMBER_METAL_DTYPE_Q8_0);
+        const bool gu_both_q4k = gu_no_bias &&
+            (layer.gate_proj.dtype == EMBER_METAL_DTYPE_Q4_K) &&
+            (layer.up_proj.dtype == EMBER_METAL_DTYPE_Q4_K);
+        if (n_tokens == 1u && (gu_both_q8 || gu_both_q4k)) {
+            GateUpParams gup{
+                layer.gate_proj.offset,
+                layer.up_proj.offset,
+                layer.gate_proj.in_features,
+                layer.gate_proj.out_features
+            };
+            [enc setComputePipelineState:(gu_both_q8 ? pso_matvec_gate_up_silu
+                                                     : pso_matvec_q4_k_gate_up_silu)];
+            [enc setBuffer:buf_norm offset:0 atIndex:0];
+            [enc setBuffer:layer.gate_proj.buffer offset:0 atIndex:1];
+            [enc setBuffer:layer.up_proj.buffer offset:0 atIndex:2];
+            [enc setBuffer:buf_gate offset:0 atIndex:3];
+            [enc setBytes:&gup length:sizeof(gup) atIndex:4];
+            uint32_t tgs = (layer.gate_proj.out_features + 3u) / 4u;
+            uint32_t thr = gu_both_q8 ? 128u : 64u;
+            [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(thr, 1, 1)];
+
+            encode_linear(enc, buf_gate, 0, layer.down_proj, down_dst, 1u, fuse_residual);
+        } else {
+            encode_linear(enc, buf_norm, 0, layer.gate_proj, buf_gate, n_tokens);
+            encode_linear(enc, buf_norm, 0, layer.up_proj, buf_up, n_tokens);
+            [enc setComputePipelineState:pso_silu_mul];
+            [enc setBuffer:buf_gate offset:0 atIndex:0];
+            [enc setBuffer:buf_up offset:0 atIndex:1];
+            [enc setBuffer:buf_gate offset:0 atIndex:2];
+            [enc setBytes:&total_inter length:sizeof(total_inter) atIndex:3];
+            uint32_t silu_threads = (total_inter + 3u) / 4u;
+            [enc dispatchThreads:MTLSizeMake(silu_threads, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            encode_linear(enc, buf_gate, 0, layer.down_proj, down_dst, n_tokens, fuse_residual);
+        }
+    }
+
+    void encode_final_norm(id<MTLComputeCommandEncoder> enc, uint32_t n_tokens) {
+        const uint64_t last_x_offset = uint64_t(n_tokens - 1u) * embed_dim * sizeof(float);
+        RmsNormParams rp{1u, embed_dim, final_norm_eps};
+        [enc setComputePipelineState:pso_rms_norm];
+        [enc setBuffer:buf_x offset:last_x_offset atIndex:0];
+        [enc setBuffer:final_norm offset:0 atIndex:1];
+        [enc setBuffer:buf_norm offset:0 atIndex:2];
+        [enc setBytes:&rp length:sizeof(rp) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
     void encode_forward(
         id<MTLComputeCommandEncoder> enc,
         uint32_t n_tokens,
@@ -446,271 +761,18 @@ struct EmberMetalLlamaEngine {
             tok_buf = buf_tokens;
         }
         // 1. Token embeddings (Q8_0 / Q4_K / Q6_K / F16 / BF16 -> f32)
-        {
-            EmbedParams ep{embed_tokens.offset, n_tokens, embed_dim};
-            id<MTLComputePipelineState> emb_pso = pso_embed;
-            if (embed_tokens.dtype == EMBER_METAL_DTYPE_Q4_K) emb_pso = pso_embed_q4_k;
-            else if (embed_tokens.dtype == EMBER_METAL_DTYPE_Q6_K) emb_pso = pso_embed_q6_k;
-            else if (embed_tokens.dtype == EMBER_METAL_DTYPE_F16) emb_pso = pso_embed_f16;
-            else if (embed_tokens.dtype == EMBER_METAL_DTYPE_BF16) emb_pso = pso_embed_bf16;
-            [enc setComputePipelineState:emb_pso];
-            [enc setBuffer:tok_buf offset:tok_offset atIndex:0];
-            [enc setBuffer:embed_tokens.buffer offset:0 atIndex:1];
-            [enc setBuffer:buf_x offset:0 atIndex:2];
-            [enc setBytes:&ep length:sizeof(ep) atIndex:3];
-            [enc dispatchThreads:MTLSizeMake(embed_dim, n_tokens, 1)
-                threadsPerThreadgroup:MTLSizeMake(std::min(embed_dim, 256u), 1, 1)];
-        }
-
-        const uint32_t total_inter = n_tokens * inter_dim;
-        const uint32_t q_dim = n_heads * head_dim;
-        const uint32_t kv_dim = n_kv_heads * head_dim;
-        const uint32_t half_head = head_dim / 2u;
-        const float attn_scale = 1.0f / std::sqrt(float(head_dim));
-        const bool is_d64 = (head_dim == 64u);
-        const bool is_d128 = (head_dim == 128u);
+        encode_embed(enc, n_tokens, tok_buf, tok_offset);
 
         // 2. Transformer layers
         for (uint32_t l = 0; l < n_layers; ++l) {
-            const MetalLayerBuffers& layer = layers[l];
-
-            // Pre-attention RMSNorm
-            {
-                RmsNormParams rp{n_tokens, embed_dim, layer.norm_eps};
-                [enc setComputePipelineState:pso_rms_norm];
-                [enc setBuffer:buf_x offset:0 atIndex:0];
-                [enc setBuffer:layer.attn_norm offset:0 atIndex:1];
-                [enc setBuffer:buf_norm offset:0 atIndex:2];
-                [enc setBytes:&rp length:sizeof(rp) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake(n_tokens, 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            }
-
-            // Q, K, V projections
-            const bool qkv_all_q8 =
-                (layer.q_proj.dtype == EMBER_METAL_DTYPE_Q8_0) &&
-                (layer.k_proj.dtype == EMBER_METAL_DTYPE_Q8_0) &&
-                (layer.v_proj.dtype == EMBER_METAL_DTYPE_Q8_0);
-            if (n_tokens == 1u && qkv_all_q8 && (q_dim % 2u == 0u) && (kv_dim % 2u == 0u)) {
-                QkvParams qkv{
-                    layer.q_proj.offset, layer.k_proj.offset, layer.v_proj.offset,
-                    embed_dim, q_dim, kv_dim
-                };
-                [enc setComputePipelineState:pso_matvec_qkv];
-                [enc setBuffer:buf_norm offset:0 atIndex:0];
-                [enc setBuffer:layer.q_proj.buffer offset:0 atIndex:1];
-                [enc setBuffer:layer.k_proj.buffer offset:0 atIndex:2];
-                [enc setBuffer:layer.v_proj.buffer offset:0 atIndex:3];
-                [enc setBuffer:buf_q offset:0 atIndex:4];
-                [enc setBuffer:buf_k offset:0 atIndex:5];
-                [enc setBuffer:buf_v offset:0 atIndex:6];
-                [enc setBytes:&qkv length:sizeof(qkv) atIndex:7];
-                uint32_t tgs = (q_dim + 2u * kv_dim + 1u) / 2u;
-                [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                encode_bias_if_present(enc, buf_q, layer.q_proj, 1u);
-                encode_bias_if_present(enc, buf_k, layer.k_proj, 1u);
-                encode_bias_if_present(enc, buf_v, layer.v_proj, 1u);
-            } else {
-                encode_linear(enc, buf_norm, 0, layer.q_proj, buf_q, n_tokens);
-                encode_linear(enc, buf_norm, 0, layer.k_proj, buf_k, n_tokens);
-                encode_linear(enc, buf_norm, 0, layer.v_proj, buf_v, n_tokens);
-            }
-
-            // Optional Qwen3 QK-norm (BeforeRope)
-            if (qk_norm_order == 1u) {
-                if (layer.q_norm != nil) {
-                    HeadRmsNormParams hp{n_tokens, n_heads, head_dim, start_pos, max_context, l, 0u, layer.qk_norm_eps};
-                    [enc setComputePipelineState:pso_head_rms_norm];
-                    [enc setBuffer:buf_q offset:0 atIndex:0];
-                    [enc setBuffer:layer.q_norm offset:0 atIndex:1];
-                    [enc setBuffer:kv_k offset:0 atIndex:2];
-                    [enc setBytes:&hp length:sizeof(hp) atIndex:3];
-                    [enc dispatchThreadgroups:MTLSizeMake(n_heads, n_tokens, 1)
-                        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                }
-                if (layer.k_norm != nil) {
-                    HeadRmsNormParams hp{n_tokens, n_kv_heads, head_dim, start_pos, max_context, l, 0u, layer.qk_norm_eps};
-                    [enc setComputePipelineState:pso_head_rms_norm];
-                    [enc setBuffer:buf_k offset:0 atIndex:0];
-                    [enc setBuffer:layer.k_norm offset:0 atIndex:1];
-                    [enc setBuffer:kv_k offset:0 atIndex:2];
-                    [enc setBytes:&hp length:sizeof(hp) atIndex:3];
-                    [enc dispatchThreadgroups:MTLSizeMake(n_kv_heads, n_tokens, 1)
-                        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                }
-            }
-
-            // Fused RoPE + KV cache store (defers K cache write when AfterRope k_norm applies)
-            const bool defer_k_store = (qk_norm_order == 0u) && (layer.k_norm != nil);
-            {
-                RopeKvParams rkp{
-                    n_tokens, start_pos, n_heads, n_kv_heads,
-                    head_dim, max_context, l, rope_layout,
-                    defer_k_store ? 1u : 0u
-                };
-                [enc setComputePipelineState:pso_rope_kv];
-                [enc setBuffer:buf_q offset:0 atIndex:0];
-                [enc setBuffer:buf_k offset:0 atIndex:1];
-                [enc setBuffer:buf_v offset:0 atIndex:2];
-                [enc setBuffer:rope_cos offset:0 atIndex:3];
-                [enc setBuffer:rope_sin offset:0 atIndex:4];
-                [enc setBuffer:kv_k offset:0 atIndex:5];
-                [enc setBuffer:kv_v offset:0 atIndex:6];
-                [enc setBytes:&rkp length:sizeof(rkp) atIndex:7];
-                [enc dispatchThreads:MTLSizeMake(half_head, n_heads, n_tokens)
-                    threadsPerThreadgroup:MTLSizeMake(std::min(half_head, 64u), 1, 1)];
-            }
-
-            // Optional Qwen3 QK-norm (AfterRope): K norm also writes directly to kv_k!
-            if (qk_norm_order == 0u) {
-                if (layer.q_norm != nil) {
-                    HeadRmsNormParams hp{n_tokens, n_heads, head_dim, start_pos, max_context, l, 0u, layer.qk_norm_eps};
-                    [enc setComputePipelineState:pso_head_rms_norm];
-                    [enc setBuffer:buf_q offset:0 atIndex:0];
-                    [enc setBuffer:layer.q_norm offset:0 atIndex:1];
-                    [enc setBuffer:kv_k offset:0 atIndex:2];
-                    [enc setBytes:&hp length:sizeof(hp) atIndex:3];
-                    [enc dispatchThreadgroups:MTLSizeMake(n_heads, n_tokens, 1)
-                        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                }
-                if (layer.k_norm != nil) {
-                    HeadRmsNormParams hp{n_tokens, n_kv_heads, head_dim, start_pos, max_context, l, 1u, layer.qk_norm_eps};
-                    [enc setComputePipelineState:pso_head_rms_norm];
-                    [enc setBuffer:buf_k offset:0 atIndex:0];
-                    [enc setBuffer:layer.k_norm offset:0 atIndex:1];
-                    [enc setBuffer:kv_k offset:0 atIndex:2];
-                    [enc setBytes:&hp length:sizeof(hp) atIndex:3];
-                    [enc dispatchThreadgroups:MTLSizeMake(n_kv_heads, n_tokens, 1)
-                        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                }
-            }
-
-            // Coalesced register-resident GQA causal FlashAttention
-            {
-                AttentionParams ap{
-                    n_tokens, start_pos, n_heads, n_kv_heads,
-                    head_dim, max_context, l, attn_scale
-                };
-                if (is_d64 && n_tokens == 1u) {
-                    [enc setComputePipelineState:pso_attn_decode_d64];
-                    [enc setBuffer:buf_q offset:0 atIndex:0];
-                    [enc setBuffer:kv_k offset:0 atIndex:1];
-                    [enc setBuffer:kv_v offset:0 atIndex:2];
-                    [enc setBuffer:buf_attn offset:0 atIndex:3];
-                    [enc setBytes:&ap length:sizeof(ap) atIndex:4];
-                    [enc dispatchThreadgroups:MTLSizeMake(n_heads, 1, 1)
-                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                } else if (is_d128 && n_tokens == 1u) {
-                    [enc setComputePipelineState:pso_attn_decode_d128];
-                    [enc setBuffer:buf_q offset:0 atIndex:0];
-                    [enc setBuffer:kv_k offset:0 atIndex:1];
-                    [enc setBuffer:kv_v offset:0 atIndex:2];
-                    [enc setBuffer:buf_attn offset:0 atIndex:3];
-                    [enc setBytes:&ap length:sizeof(ap) atIndex:4];
-                    [enc dispatchThreadgroups:MTLSizeMake(n_heads, 1, 1)
-                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                } else if (is_d64 && n_tokens >= 16u) {
-                    [enc setComputePipelineState:pso_attn_prefill_flash_d64];
-                    [enc setBuffer:buf_q offset:0 atIndex:0];
-                    [enc setBuffer:kv_k offset:0 atIndex:1];
-                    [enc setBuffer:kv_v offset:0 atIndex:2];
-                    [enc setBuffer:buf_attn offset:0 atIndex:3];
-                    [enc setBytes:&ap length:sizeof(ap) atIndex:4];
-                    [enc dispatchThreadgroups:MTLSizeMake(n_heads, (n_tokens + 31u) / 32u, 1)
-                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                } else if (is_d64) {
-                    [enc setComputePipelineState:pso_attn_prefill_d64];
-                    [enc setBuffer:buf_q offset:0 atIndex:0];
-                    [enc setBuffer:kv_k offset:0 atIndex:1];
-                    [enc setBuffer:kv_v offset:0 atIndex:2];
-                    [enc setBuffer:buf_attn offset:0 atIndex:3];
-                    [enc setBytes:&ap length:sizeof(ap) atIndex:4];
-                    [enc dispatchThreadgroups:MTLSizeMake(n_heads, n_tokens, 1)
-                        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                } else {
-                    [enc setComputePipelineState:pso_attn_generic];
-                    [enc setBuffer:buf_q offset:0 atIndex:0];
-                    [enc setBuffer:kv_k offset:0 atIndex:1];
-                    [enc setBuffer:kv_v offset:0 atIndex:2];
-                    [enc setBuffer:buf_attn offset:0 atIndex:3];
-                    [enc setBytes:&ap length:sizeof(ap) atIndex:4];
-                    [enc dispatchThreadgroups:MTLSizeMake(n_heads, n_tokens, 1)
-                        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                }
-            }
-
+            encode_layer_to_attention_heads(enc, l, n_tokens, start_pos);
             // O projection + fused residual add (both decode and prefill!)
-            encode_linear(enc, buf_attn, 0, layer.o_proj, buf_x, n_tokens, true);
-
-            // Pre-MLP RMSNorm
-            {
-                RmsNormParams rp{n_tokens, embed_dim, layer.norm_eps};
-                [enc setComputePipelineState:pso_rms_norm];
-                [enc setBuffer:buf_x offset:0 atIndex:0];
-                [enc setBuffer:layer.ffn_norm offset:0 atIndex:1];
-                [enc setBuffer:buf_norm offset:0 atIndex:2];
-                [enc setBytes:&rp length:sizeof(rp) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake(n_tokens, 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            }
-
-            // Gate & Up + SiLU*Mul + Down + fused residual add
-            const bool gu_no_bias = (layer.gate_proj.bias == nil) && (layer.up_proj.bias == nil);
-            const bool gu_both_q8 = gu_no_bias &&
-                (layer.gate_proj.dtype == EMBER_METAL_DTYPE_Q8_0) &&
-                (layer.up_proj.dtype == EMBER_METAL_DTYPE_Q8_0);
-            const bool gu_both_q4k = gu_no_bias &&
-                (layer.gate_proj.dtype == EMBER_METAL_DTYPE_Q4_K) &&
-                (layer.up_proj.dtype == EMBER_METAL_DTYPE_Q4_K);
-            if (n_tokens == 1u && (gu_both_q8 || gu_both_q4k)) {
-                GateUpParams gup{
-                    layer.gate_proj.offset,
-                    layer.up_proj.offset,
-                    layer.gate_proj.in_features,
-                    layer.gate_proj.out_features
-                };
-                [enc setComputePipelineState:(gu_both_q8 ? pso_matvec_gate_up_silu
-                                                         : pso_matvec_q4_k_gate_up_silu)];
-                [enc setBuffer:buf_norm offset:0 atIndex:0];
-                [enc setBuffer:layer.gate_proj.buffer offset:0 atIndex:1];
-                [enc setBuffer:layer.up_proj.buffer offset:0 atIndex:2];
-                [enc setBuffer:buf_gate offset:0 atIndex:3];
-                [enc setBytes:&gup length:sizeof(gup) atIndex:4];
-                uint32_t tgs = (layer.gate_proj.out_features + 3u) / 4u;
-                uint32_t thr = gu_both_q8 ? 128u : 64u;
-                [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(thr, 1, 1)];
-
-                encode_linear(enc, buf_gate, 0, layer.down_proj, buf_x, 1u, true);
-            } else {
-                encode_linear(enc, buf_norm, 0, layer.gate_proj, buf_gate, n_tokens);
-                encode_linear(enc, buf_norm, 0, layer.up_proj, buf_up, n_tokens);
-                [enc setComputePipelineState:pso_silu_mul];
-                [enc setBuffer:buf_gate offset:0 atIndex:0];
-                [enc setBuffer:buf_up offset:0 atIndex:1];
-                [enc setBuffer:buf_gate offset:0 atIndex:2];
-                [enc setBytes:&total_inter length:sizeof(total_inter) atIndex:3];
-                uint32_t silu_threads = (total_inter + 3u) / 4u;
-                [enc dispatchThreads:MTLSizeMake(silu_threads, 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-                encode_linear(enc, buf_gate, 0, layer.down_proj, buf_x, n_tokens, true);
-            }
+            encode_linear(enc, buf_attn, 0, layers[l].o_proj, buf_x, n_tokens, true);
+            encode_layer_mlp(enc, l, n_tokens, true);
         }
 
         // 3. Final RMSNorm on last token only + LM head (M = 1)
-        const uint64_t last_x_offset = uint64_t(n_tokens - 1u) * embed_dim * sizeof(float);
-        {
-            RmsNormParams rp{1u, embed_dim, final_norm_eps};
-            [enc setComputePipelineState:pso_rms_norm];
-            [enc setBuffer:buf_x offset:last_x_offset atIndex:0];
-            [enc setBuffer:final_norm offset:0 atIndex:1];
-            [enc setBuffer:buf_norm offset:0 atIndex:2];
-            [enc setBytes:&rp length:sizeof(rp) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        }
+        encode_final_norm(enc, n_tokens);
         encode_linear(enc, buf_norm, 0, lm_head, buf_logits, 1u);
 
         // 4. Optional GPU argmax (avoids 512 KB logits memcpy on greedy decode)
@@ -1107,6 +1169,234 @@ int ember_metal_llama_decode_greedy_steps(
             tokens_out[s] = outs[s].token_id;
             logits_out[s] = outs[s].logit;
         }
+        return 0;
+    }
+}
+
+int ember_metal_llama_forward_hooked(
+    EmberMetalLlamaEngine* engine,
+    const uint32_t* token_ids,
+    uint32_t n_tokens,
+    uint32_t start_pos,
+    const uint8_t* layer_masks,
+    uint8_t global_mask,
+    EmberMetalHookCallback callback,
+    void* user_data,
+    float* logits_out,
+    char* err_buf,
+    std::size_t err_cap
+) {
+    if (!engine || !token_ids || !logits_out || n_tokens == 0) {
+        set_error(err_buf, err_cap, "invalid arguments to Metal hooked forward pass");
+        return -1;
+    }
+    if (start_pos + n_tokens > engine->max_context) {
+        set_error(err_buf, err_cap, "sequence position exceeds Metal KV cache capacity");
+        return -2;
+    }
+
+    bool any_layer_hook = false;
+    if (layer_masks != nullptr) {
+        for (uint32_t l = 0; l < engine->n_layers; ++l) {
+            if (layer_masks[l] != 0u) {
+                any_layer_hook = true;
+                break;
+            }
+        }
+    }
+    const bool need_before_logits = (global_mask & EMBER_METAL_GLOBAL_BEFORE_LOGITS) != 0u;
+    const bool need_after_logits  = (global_mask & EMBER_METAL_GLOBAL_AFTER_LOGITS) != 0u;
+
+    if (!any_layer_hook && !need_before_logits && !need_after_logits) {
+        return ember_metal_llama_forward_last_logits(
+            engine, token_ids, n_tokens, start_pos, logits_out, err_buf, err_cap
+        );
+    }
+    if (!callback) {
+        set_error(err_buf, err_cap, "hooked Metal forward pass requires a non-null callback");
+        return -1;
+    }
+
+    @autoreleasepool {
+        std::string err;
+        if (!engine->ensure_scratch(n_tokens, err)) {
+            set_error(err_buf, err_cap, err);
+            return -3;
+        }
+        const uint32_t q_dim = engine->n_heads * engine->head_dim;
+        const uint64_t max_hook_elems = std::max(
+            uint64_t(n_tokens) * engine->embed_dim,
+            uint64_t(n_tokens) * q_dim
+        );
+        if (any_layer_hook || need_before_logits) {
+            if (!engine->ensure_hook_staging(max_hook_elems * sizeof(float), err)) {
+                set_error(err_buf, err_cap, err);
+                return -3;
+            }
+        }
+
+        std::memcpy(engine->buf_tokens.contents, token_ids, uint64_t(n_tokens) * sizeof(uint32_t));
+
+        id<MTLCommandBuffer> cb = [engine->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+        auto flush_and_hook = [&](
+            uint32_t stage,
+            uint32_t layer,
+            id<MTLBuffer> gpu_buf,
+            uint32_t rows,
+            uint32_t cols
+        ) -> int {
+            const uint64_t nbytes = uint64_t(rows) * uint64_t(cols) * sizeof(float);
+            [enc endEncoding];
+            {
+                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                [blit copyFromBuffer:gpu_buf
+                        sourceOffset:0
+                            toBuffer:engine->buf_hook_tmp
+                   destinationOffset:0
+                                size:nbytes];
+                [blit endEncoding];
+            }
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted) {
+                std::string msg = "Metal command buffer failed before hook: ";
+                msg += cb.error ? cb.error.localizedDescription.UTF8String : "unknown error";
+                set_error(err_buf, err_cap, msg);
+                return -4;
+            }
+
+            uint32_t mutated = 0u;
+            int cb_rc = callback(
+                user_data,
+                stage,
+                layer,
+                reinterpret_cast<float*>(engine->buf_hook_tmp.contents),
+                rows,
+                cols,
+                &mutated,
+                err_buf,
+                err_cap
+            );
+            if (cb_rc != 0) {
+                return -6;
+            }
+
+            cb = [engine->queue commandBuffer];
+            if (mutated != 0u) {
+                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                [blit copyFromBuffer:engine->buf_hook_tmp
+                        sourceOffset:0
+                            toBuffer:gpu_buf
+                   destinationOffset:0
+                                size:nbytes];
+                [blit endEncoding];
+            }
+            enc = [cb computeCommandEncoder];
+            return 0;
+        };
+
+        // 1. Token embeddings
+        engine->encode_embed(enc, n_tokens, engine->buf_tokens, 0u);
+
+        // 2. Transformer layers
+        for (uint32_t l = 0; l < engine->n_layers; ++l) {
+            const uint8_t mask = layer_masks ? layer_masks[l] : 0u;
+
+            if (mask & EMBER_METAL_LAYER_BEFORE_LAYER) {
+                int rc = flush_and_hook(
+                    EMBER_METAL_STAGE_BEFORE_LAYER, l, engine->buf_x, n_tokens, engine->embed_dim
+                );
+                if (rc != 0) return rc;
+            }
+
+            engine->encode_layer_to_attention_heads(enc, l, n_tokens, start_pos);
+
+            if (mask & EMBER_METAL_LAYER_BEFORE_O_PROJ) {
+                int rc = flush_and_hook(
+                    EMBER_METAL_STAGE_BEFORE_O_PROJ, l, engine->buf_attn, n_tokens, q_dim
+                );
+                if (rc != 0) return rc;
+            }
+
+            if (mask & EMBER_METAL_LAYER_AFTER_ATTENTION) {
+                // De-fuse o_proj residual add so hook observes/intervenes pre-residual.
+                engine->encode_linear(enc, engine->buf_attn, 0, engine->layers[l].o_proj,
+                                      engine->buf_proj, n_tokens, false);
+                int rc = flush_and_hook(
+                    EMBER_METAL_STAGE_AFTER_ATTENTION, l, engine->buf_proj, n_tokens, engine->embed_dim
+                );
+                if (rc != 0) return rc;
+                engine->encode_add_inplace(enc, engine->buf_x, engine->buf_proj,
+                                           n_tokens * engine->embed_dim);
+            } else {
+                engine->encode_linear(enc, engine->buf_attn, 0, engine->layers[l].o_proj,
+                                      engine->buf_x, n_tokens, true);
+            }
+
+            if (mask & EMBER_METAL_LAYER_AFTER_MLP) {
+                // De-fuse down_proj residual add so hook observes/intervenes pre-residual.
+                engine->encode_layer_mlp(enc, l, n_tokens, false);
+                int rc = flush_and_hook(
+                    EMBER_METAL_STAGE_AFTER_MLP, l, engine->buf_proj, n_tokens, engine->embed_dim
+                );
+                if (rc != 0) return rc;
+                engine->encode_add_inplace(enc, engine->buf_x, engine->buf_proj,
+                                           n_tokens * engine->embed_dim);
+            } else {
+                engine->encode_layer_mlp(enc, l, n_tokens, true);
+            }
+
+            if (mask & EMBER_METAL_LAYER_AFTER_LAYER) {
+                int rc = flush_and_hook(
+                    EMBER_METAL_STAGE_AFTER_LAYER, l, engine->buf_x, n_tokens, engine->embed_dim
+                );
+                if (rc != 0) return rc;
+            }
+        }
+
+        // 3. Final RMSNorm on last token only
+        engine->encode_final_norm(enc, n_tokens);
+        if (need_before_logits) {
+            int rc = flush_and_hook(
+                EMBER_METAL_STAGE_BEFORE_LOGITS, 0u, engine->buf_norm, 1u, engine->embed_dim
+            );
+            if (rc != 0) return rc;
+        }
+
+        // 4. LM head (M = 1) into shared `buf_logits`
+        engine->encode_linear(enc, engine->buf_norm, 0, engine->lm_head, engine->buf_logits, 1u);
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            std::string msg = "Metal command buffer failed: ";
+            msg += cb.error ? cb.error.localizedDescription.UTF8String : "unknown error";
+            set_error(err_buf, err_cap, msg);
+            return -4;
+        }
+
+        if (need_after_logits) {
+            uint32_t mutated = 0u;
+            int cb_rc = callback(
+                user_data,
+                EMBER_METAL_STAGE_AFTER_LOGITS,
+                0u,
+                reinterpret_cast<float*>(engine->buf_logits.contents),
+                1u,
+                engine->vocab_size,
+                &mutated,
+                err_buf,
+                err_cap
+            );
+            if (cb_rc != 0) {
+                return -6;
+            }
+        }
+
+        std::memcpy(logits_out, engine->buf_logits.contents, uint64_t(engine->vocab_size) * sizeof(float));
         return 0;
     }
 }

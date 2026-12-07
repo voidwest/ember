@@ -69,6 +69,8 @@ pub enum DispatchPath {
     Planned,
     /// Generic tensor path (prefill and ineligible decode).
     Generic,
+    /// Apple Silicon Metal GPU execution path.
+    Metal,
     /// Unknown or not recorded.
     Unknown,
 }
@@ -79,6 +81,7 @@ impl fmt::Display for DispatchPath {
             Self::Fast => f.write_str("fast"),
             Self::Planned => f.write_str("planned"),
             Self::Generic => f.write_str("generic"),
+            Self::Metal => f.write_str("metal"),
             Self::Unknown => f.write_str("unknown"),
         }
     }

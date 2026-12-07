@@ -12,7 +12,9 @@
 //! bit-identical, and is therefore opt-in.
 
 use crate::backend::CpuBackend;
+use crate::experiments::{ExecutionContext, ExperimentRunner, TensorAccess};
 use crate::half_weight::{HalfDtype, HalfWeight};
+use crate::hook_types::{ActivationStage, DispatchPath};
 use crate::llama::{Llama, LlamaEmbedding, QkNormOrder, RopeLayout};
 use crate::model::{Linear, WeightKindView};
 use crate::quant::QuantizedWeight;
@@ -127,6 +129,7 @@ fn embedding_desc(embed: &LlamaEmbedding<CpuBackend>) -> Result<ffi::WeightDesc,
 /// Q8_0, Q4_K, Q6_K, F16, and BF16 weights).
 pub struct MetalLlamaSession<'a> {
     handle: *mut ffi::EngineHandle,
+    n_layers: usize,
     vocab_size: usize,
     max_context: usize,
     _model: PhantomData<&'a Llama<CpuBackend>>,
@@ -235,6 +238,7 @@ impl<'a> MetalLlamaSession<'a> {
         let handle = unsafe { ffi::create_engine(&desc, to_u32(clamped_ctx, "max_context")?) }?;
         Ok(Self {
             handle,
+            n_layers: model.config.n_layers,
             vocab_size: model.config.vocab_size,
             max_context: clamped_ctx,
             _model: PhantomData,
@@ -305,6 +309,174 @@ impl<'a> MetalLlamaSession<'a> {
         unsafe {
             ffi::decode_greedy_steps(self.handle, first_token, start_u32, tokens_out, logits_out)
         }
+    }
+
+    /// Run a forward pass over `token_ids` starting at `start_pos` with active
+    /// experiment/capture hooks on Apple Silicon unified memory, writing the
+    /// last token's `[vocab_size]` logits into `logits_out`.
+    ///
+    /// Unhooked layers stay fused in a single Metal command buffer; hooked
+    /// sites synchronize and de-fuse residual adds only where requested by
+    /// `runner.uses_activation_site(...)`.
+    pub fn forward_last_logits_with_experiment(
+        &mut self,
+        token_ids: &[u32],
+        start_pos: usize,
+        execution: ExecutionContext<'_>,
+        runner: &mut ExperimentRunner,
+        logits_out: &mut [f32],
+    ) -> Result<(), String> {
+        if logits_out.len() != self.vocab_size {
+            return Err(format!(
+                "Metal logits buffer length {} != vocab_size {}",
+                logits_out.len(),
+                self.vocab_size
+            ));
+        }
+        let start_u32 =
+            u32::try_from(start_pos).map_err(|_| format!("start_pos ({start_pos}) exceeds u32"))?;
+
+        runner.note_dispatch(execution.phase, DispatchPath::Metal);
+
+        let phase = execution.phase;
+        let mut layer_masks = vec![0u8; self.n_layers];
+        for (layer, mask) in layer_masks.iter_mut().enumerate() {
+            if runner.uses_activation_site(ActivationStage::BeforeLayer, Some(layer), phase) {
+                *mask |= ffi::LAYER_BEFORE_LAYER;
+            }
+            if runner.uses_activation_site(ActivationStage::BeforeOProj, Some(layer), phase) {
+                *mask |= ffi::LAYER_BEFORE_O_PROJ;
+            }
+            if runner.uses_activation_site(ActivationStage::AfterAttention, Some(layer), phase) {
+                *mask |= ffi::LAYER_AFTER_ATTENTION;
+            }
+            if runner.uses_activation_site(ActivationStage::AfterMlp, Some(layer), phase) {
+                *mask |= ffi::LAYER_AFTER_MLP;
+            }
+            if runner.uses_activation_site(ActivationStage::AfterLayer, Some(layer), phase) {
+                *mask |= ffi::LAYER_AFTER_LAYER;
+            }
+        }
+        let mut global_mask = 0u8;
+        if runner.uses_activation_site(ActivationStage::BeforeLogits, None, phase) {
+            global_mask |= ffi::GLOBAL_BEFORE_LOGITS;
+        }
+        if runner.uses_activation_site(ActivationStage::AfterLogits, None, phase) {
+            global_mask |= ffi::GLOBAL_AFTER_LOGITS;
+        }
+
+        struct HookBridge<'r, 'e> {
+            runner: &'r mut ExperimentRunner,
+            execution: ExecutionContext<'e>,
+            intervenes: bool,
+            error: Option<String>,
+        }
+
+        unsafe extern "C" fn trampoline(
+            user_data: *mut core::ffi::c_void,
+            stage: u32,
+            layer: u32,
+            data: *mut f32,
+            rows: u32,
+            cols: u32,
+            mutated: *mut u32,
+            err_buf: *mut u8,
+            err_cap: usize,
+        ) -> i32 {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // SAFETY: `user_data` points to the live stack `HookBridge` in
+                // `forward_last_logits_with_experiment`, invoked synchronously.
+                let bridge = unsafe { &mut *user_data.cast::<HookBridge<'_, '_>>() };
+                let rows_usize = rows as usize;
+                let cols_usize = cols as usize;
+                let len = rows_usize.saturating_mul(cols_usize);
+                // SAFETY: `metal_llama.mm` guarantees `data` points to `rows * cols`
+                // writable contiguous floats in shared unified memory while the GPU
+                // command buffer is idle.
+                let slice = unsafe { std::slice::from_raw_parts_mut(data, len) };
+                let mut access = TensorAccess::new(rows_usize, cols_usize, slice);
+                let layer_idx = layer as usize;
+                let exec = bridge.execution;
+                let hook_res = match stage {
+                    ffi::STAGE_BEFORE_LAYER => {
+                        bridge.runner.before_layer(exec, layer_idx, &mut access)
+                    }
+                    ffi::STAGE_BEFORE_O_PROJ => {
+                        bridge.runner.before_o_proj(exec, layer_idx, &mut access)
+                    }
+                    ffi::STAGE_AFTER_ATTENTION => {
+                        bridge.runner.after_attention(exec, layer_idx, &mut access)
+                    }
+                    ffi::STAGE_AFTER_MLP => bridge.runner.after_mlp(exec, layer_idx, &mut access),
+                    ffi::STAGE_AFTER_LAYER => {
+                        bridge.runner.after_layer(exec, layer_idx, &mut access)
+                    }
+                    ffi::STAGE_BEFORE_LOGITS => bridge.runner.before_logits(&exec, &mut access),
+                    ffi::STAGE_AFTER_LOGITS => bridge.runner.after_logits(&exec, &mut access),
+                    _ => return Err(format!("unknown Metal hook stage id {stage}")),
+                };
+                if let Err(failure) = hook_res {
+                    return Err(failure.to_string());
+                }
+                if bridge.intervenes && !mutated.is_null() {
+                    // SAFETY: `mutated` is a valid non-null out pointer from `metal_llama.mm`.
+                    unsafe {
+                        *mutated = 1;
+                    }
+                }
+                Ok(())
+            }));
+
+            let err_msg = match result {
+                Ok(Ok(())) => return 0,
+                Ok(Err(msg)) => msg,
+                Err(_) => "panic inside Metal experiment hook callback".to_string(),
+            };
+
+            if !user_data.is_null() {
+                // SAFETY: `user_data` is the live `HookBridge` on the caller stack.
+                let bridge = unsafe { &mut *user_data.cast::<HookBridge<'_, '_>>() };
+                bridge.error = Some(err_msg.clone());
+            }
+            if !err_buf.is_null() && err_cap > 0 {
+                let bytes = err_msg.as_bytes();
+                let n = bytes.len().min(err_cap - 1);
+                // SAFETY: `err_buf` has capacity `err_cap`.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(bytes.as_ptr(), err_buf, n);
+                    *err_buf.add(n) = 0;
+                }
+            }
+            -1
+        }
+
+        let intervenes = runner.intervenes();
+        let mut bridge = HookBridge {
+            runner,
+            execution,
+            intervenes,
+            error: None,
+        };
+
+        // SAFETY: `self.handle` is live and exclusively borrowed, `layer_masks`
+        // has length `self.n_layers`, `logits_out` matches `self.vocab_size`,
+        // and `bridge` outlives the synchronous C call.
+        let ffi_res = unsafe {
+            ffi::forward_hooked(
+                self.handle,
+                token_ids,
+                start_u32,
+                &layer_masks,
+                global_mask,
+                trampoline,
+                (&mut bridge as *mut HookBridge<'_, '_>).cast::<core::ffi::c_void>(),
+                logits_out,
+            )
+        };
+        if let Some(err) = bridge.error {
+            return Err(err);
+        }
+        ffi_res
     }
 }
 
@@ -406,6 +578,10 @@ mod tests {
     }
 
     fn assert_logits_close(cpu: &[f32], gpu: &[f32], label: &str, max_rel: f32) {
+        assert_tensor_close(cpu, gpu, label, max_rel, 0.9995);
+    }
+
+    fn assert_tensor_close(cpu: &[f32], gpu: &[f32], label: &str, max_rel: f32, min_cos: f64) {
         assert_eq!(cpu.len(), gpu.len());
         let mut max_abs = 0.0f32;
         let mut max_mag = 0.0f32;
@@ -415,7 +591,7 @@ mod tests {
         for (&a, &b) in cpu.iter().zip(gpu.iter()) {
             assert!(
                 b.is_finite(),
-                "{label}: Metal produced non-finite logit {b}"
+                "{label}: Metal produced non-finite value {b}"
             );
             max_abs = max_abs.max((a - b).abs());
             max_mag = max_mag.max(a.abs());
@@ -429,8 +605,8 @@ mod tests {
             "  [{label}] max_abs={max_abs:.6} max_mag={max_mag:.3} rel={rel:.5} cos={cos:.6}"
         );
         assert!(
-            rel < max_rel && cos > 0.9995,
-            "{label}: max_abs={max_abs:.6} rel={rel:.5} (tol {max_rel}), cos={cos:.6}"
+            rel < max_rel && cos > min_cos,
+            "{label}: max_abs={max_abs:.6} rel={rel:.5} (tol {max_rel}), cos={cos:.6} (min {min_cos})"
         );
     }
 
@@ -906,5 +1082,448 @@ mod tests {
                 pre_samples[1], dec_samples[1], dec_samples[2]
             );
         }
+    }
+
+    fn make_q8_test_llama() -> Llama<CpuBackend> {
+        let (n_layers, embed_dim, inter_dim, n_heads, n_kv_heads, head_dim, vocab_size, max_seq) =
+            (2, 256, 512, 4, 2, 64, 128, 64);
+        let (rope_cos, rope_sin) = compute_rope_freqs(max_seq, head_dim, 10_000.0, None);
+        let blocks = (0..n_layers)
+            .map(|l| {
+                let s = l * 10 + 1;
+                let attn = LlamaAttention::new(
+                    Linear::new_q8_0(make_q8(embed_dim, embed_dim, s), None),
+                    Linear::new_q8_0(make_q8(n_kv_heads * head_dim, embed_dim, s + 1), None),
+                    Linear::new_q8_0(make_q8(n_kv_heads * head_dim, embed_dim, s + 2), None),
+                    Linear::new_q8_0(make_q8(embed_dim, embed_dim, s + 3), None),
+                    rope_cos.clone(),
+                    rope_sin.clone(),
+                    n_heads,
+                    n_kv_heads,
+                    head_dim,
+                    RopeLayout::AdjacentPair,
+                    QkNormOrder::AfterRope,
+                    None,
+                    None,
+                );
+                let mlp = LlamaMlp::new(
+                    Linear::new_q8_0(make_q8(inter_dim, embed_dim, s + 4), None),
+                    Linear::new_q8_0(make_q8(inter_dim, embed_dim, s + 5), None),
+                    Linear::new_q8_0(make_q8(embed_dim, inter_dim, s + 6), None),
+                );
+                LlamaBlock::new(
+                    CpuTensor::from_data(vec![embed_dim], vec![1.0; embed_dim]),
+                    attn,
+                    CpuTensor::from_data(vec![embed_dim], vec![1.0; embed_dim]),
+                    mlp,
+                    1e-5,
+                )
+            })
+            .collect();
+        Llama::from_test_parts(
+            LlamaEmbedding::Q8_0(make_q8(vocab_size, embed_dim, 99)),
+            blocks,
+            CpuTensor::from_data(vec![embed_dim], vec![1.0; embed_dim]),
+            Linear::new_q8_0(make_q8(vocab_size, embed_dim, 101), None),
+            LlamaConfig {
+                n_layers,
+                n_heads,
+                n_kv_heads,
+                embed_dim,
+                head_dim,
+                max_seq_len: max_seq,
+                rope_theta: 10_000.0,
+                norm_eps: 1e-5,
+                rope_layout: RopeLayout::AdjacentPair,
+                qk_norm_order: QkNormOrder::AfterRope,
+                vocab_size,
+            },
+        )
+    }
+
+    #[test]
+    fn metal_hooked_captures_all_seven_sites_match_cpu() {
+        use crate::experiments::ExperimentalForwardModel;
+        use crate::experiments::{
+            ExecutionPhase, Experiment, ExperimentError, LayerContext, ModelContext, ModelFamily,
+            TracingState,
+        };
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex};
+
+        if !is_available() {
+            return;
+        }
+        let backend = CpuBackend;
+        let model = make_q8_test_llama();
+        let vocab_size = model.config.vocab_size;
+
+        type CaptureMap = Arc<Mutex<BTreeMap<(String, usize), (Vec<usize>, Vec<f32>)>>>;
+        struct RecordAll(CaptureMap);
+        impl RecordAll {
+            fn push(&self, tag: &str, layer: usize, t: &TensorAccess<'_>) {
+                self.0.lock().unwrap().insert(
+                    (tag.to_string(), layer),
+                    (t.shape().to_vec(), t.values().to_vec()),
+                );
+            }
+        }
+        impl Experiment for RecordAll {
+            fn name(&self) -> &'static str {
+                "record-all"
+            }
+            fn uses_activation_stage(&self, _stage: ActivationStage) -> bool {
+                true
+            }
+            fn before_layer(
+                &mut self,
+                ctx: &LayerContext<'_>,
+                h: &mut TensorAccess<'_>,
+            ) -> Result<(), ExperimentError> {
+                self.push(
+                    &format!("{}:before-layer", ctx.execution.phase),
+                    ctx.layer_index,
+                    h,
+                );
+                Ok(())
+            }
+            fn before_o_proj(
+                &mut self,
+                ctx: &LayerContext<'_>,
+                h: &mut TensorAccess<'_>,
+            ) -> Result<(), ExperimentError> {
+                self.push(
+                    &format!("{}:before-o-proj", ctx.execution.phase),
+                    ctx.layer_index,
+                    h,
+                );
+                Ok(())
+            }
+            fn after_attention(
+                &mut self,
+                ctx: &LayerContext<'_>,
+                h: &mut TensorAccess<'_>,
+            ) -> Result<(), ExperimentError> {
+                self.push(
+                    &format!("{}:after-attention", ctx.execution.phase),
+                    ctx.layer_index,
+                    h,
+                );
+                Ok(())
+            }
+            fn after_mlp(
+                &mut self,
+                ctx: &LayerContext<'_>,
+                h: &mut TensorAccess<'_>,
+            ) -> Result<(), ExperimentError> {
+                self.push(
+                    &format!("{}:after-mlp", ctx.execution.phase),
+                    ctx.layer_index,
+                    h,
+                );
+                Ok(())
+            }
+            fn after_layer(
+                &mut self,
+                ctx: &LayerContext<'_>,
+                h: &mut TensorAccess<'_>,
+            ) -> Result<(), ExperimentError> {
+                self.push(
+                    &format!("{}:after-layer", ctx.execution.phase),
+                    ctx.layer_index,
+                    h,
+                );
+                Ok(())
+            }
+            fn before_logits(
+                &mut self,
+                ctx: &ExecutionContext<'_>,
+                h: &mut TensorAccess<'_>,
+            ) -> Result<(), ExperimentError> {
+                self.push(&format!("{}:before-logits", ctx.phase), 0, h);
+                Ok(())
+            }
+            fn after_logits(
+                &mut self,
+                ctx: &ExecutionContext<'_>,
+                h: &mut TensorAccess<'_>,
+            ) -> Result<(), ExperimentError> {
+                self.push(&format!("{}:after-logits", ctx.phase), 0, h);
+                Ok(())
+            }
+        }
+
+        let prompt: Vec<u32> = (1..=17).collect();
+        let next_tok = 5u32;
+        let model_ctx = ModelContext::new(
+            ModelFamily::Llama,
+            None,
+            "llama",
+            model.config.n_layers,
+            model.config.embed_dim,
+        );
+
+        let cpu_rec: CaptureMap = Arc::new(Mutex::new(BTreeMap::new()));
+        let mut cpu_runner = ExperimentRunner::new(RecordAll(Arc::clone(&cpu_rec)));
+        let mut cache = crate::kv_cache::KVCache::new(
+            model.config.n_layers,
+            model.config.n_kv_heads,
+            model.config.head_dim,
+            model.config.max_seq_len,
+        );
+        let pre_exec = ExecutionContext::new(
+            model_ctx,
+            ExecutionPhase::Prefill,
+            0,
+            prompt.len(),
+            TracingState::Disabled,
+        );
+        let cpu_pre = model
+            .forward_last_logits_with_experiment(
+                &backend,
+                &prompt,
+                &mut cache,
+                0,
+                pre_exec,
+                &mut cpu_runner,
+            )
+            .unwrap();
+        let dec_exec = ExecutionContext::new(
+            model_ctx,
+            ExecutionPhase::Decode,
+            prompt.len(),
+            1,
+            TracingState::Disabled,
+        );
+        let cpu_dec = model
+            .forward_last_logits_with_experiment(
+                &backend,
+                &[next_tok],
+                &mut cache,
+                prompt.len(),
+                dec_exec,
+                &mut cpu_runner,
+            )
+            .unwrap();
+
+        let gpu_rec: CaptureMap = Arc::new(Mutex::new(BTreeMap::new()));
+        let mut gpu_runner = ExperimentRunner::new(RecordAll(Arc::clone(&gpu_rec)));
+        let mut session = MetalLlamaSession::try_new(&model, 64).unwrap();
+        let mut gpu_pre = vec![0.0f32; vocab_size];
+        session
+            .forward_last_logits_with_experiment(
+                &prompt,
+                0,
+                pre_exec,
+                &mut gpu_runner,
+                &mut gpu_pre,
+            )
+            .unwrap();
+        let mut gpu_dec = vec![0.0f32; vocab_size];
+        session
+            .forward_last_logits_with_experiment(
+                &[next_tok],
+                prompt.len(),
+                dec_exec,
+                &mut gpu_runner,
+                &mut gpu_dec,
+            )
+            .unwrap();
+
+        assert_logits_close(cpu_pre.data(), &gpu_pre, "hooked-all prefill logits", 0.02);
+        assert_logits_close(cpu_dec.data(), &gpu_dec, "hooked-all decode logits", 0.02);
+
+        let cpu_map = cpu_rec.lock().unwrap();
+        let gpu_map = gpu_rec.lock().unwrap();
+        // 5 per-layer sites * 2 layers + 2 global sites = 12 per phase -> 24 total.
+        assert_eq!(cpu_map.len(), 24);
+        assert_eq!(gpu_map.len(), 24);
+        for (key, (cpu_shape, cpu_vals)) in cpu_map.iter() {
+            let (gpu_shape, gpu_vals) = gpu_map
+                .get(key)
+                .unwrap_or_else(|| panic!("missing Metal capture for {key:?}"));
+            assert_eq!(cpu_shape, gpu_shape, "shape mismatch at {key:?}");
+            assert_tensor_close(
+                cpu_vals,
+                gpu_vals,
+                &format!("{}@{}", key.0, key.1),
+                0.05,
+                0.999,
+            );
+        }
+    }
+
+    #[test]
+    fn metal_hooked_interventions_match_cpu_causal_effects() {
+        use crate::experiments::ExperimentalForwardModel;
+        use crate::experiments::{
+            ExecutionPhase, Experiment, ExperimentError, LayerContext, ModelContext, ModelFamily,
+            TracingState,
+        };
+
+        if !is_available() {
+            return;
+        }
+        let backend = CpuBackend;
+        let model = make_q8_test_llama();
+        let vocab_size = model.config.vocab_size;
+
+        struct MultiPatch;
+        impl Experiment for MultiPatch {
+            fn name(&self) -> &'static str {
+                "multi-patch"
+            }
+            fn intervenes(&self) -> bool {
+                true
+            }
+            fn uses_activation_site(
+                &self,
+                stage: ActivationStage,
+                layer: Option<usize>,
+                _phase: ExecutionPhase,
+            ) -> bool {
+                matches!(
+                    (stage, layer),
+                    (ActivationStage::AfterMlp, Some(0))
+                        | (ActivationStage::BeforeOProj, Some(1))
+                        | (ActivationStage::AfterAttention, Some(1))
+                        | (ActivationStage::AfterLogits, None)
+                )
+            }
+            fn after_mlp(
+                &mut self,
+                ctx: &LayerContext<'_>,
+                h: &mut TensorAccess<'_>,
+            ) -> Result<(), ExperimentError> {
+                if ctx.layer_index == 0 {
+                    h.zero();
+                }
+                Ok(())
+            }
+            fn before_o_proj(
+                &mut self,
+                ctx: &LayerContext<'_>,
+                h: &mut TensorAccess<'_>,
+            ) -> Result<(), ExperimentError> {
+                if ctx.layer_index == 1 {
+                    let cols = h.shape()[1];
+                    for row in h.values_mut().chunks_exact_mut(cols) {
+                        for v in &mut row[128..192] {
+                            *v *= 2.5;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            fn after_attention(
+                &mut self,
+                ctx: &LayerContext<'_>,
+                h: &mut TensorAccess<'_>,
+            ) -> Result<(), ExperimentError> {
+                if ctx.layer_index == 1 {
+                    for v in h.values_mut() {
+                        *v *= 0.25;
+                    }
+                }
+                Ok(())
+            }
+            fn after_logits(
+                &mut self,
+                _ctx: &ExecutionContext<'_>,
+                h: &mut TensorAccess<'_>,
+            ) -> Result<(), ExperimentError> {
+                h.values_mut()[7] += 3.0;
+                Ok(())
+            }
+        }
+
+        let prompt: Vec<u32> = vec![1, 3, 5, 7, 9, 11];
+        let model_ctx = ModelContext::new(
+            ModelFamily::Llama,
+            None,
+            "llama",
+            model.config.n_layers,
+            model.config.embed_dim,
+        );
+        let pre_exec = ExecutionContext::new(
+            model_ctx,
+            ExecutionPhase::Prefill,
+            0,
+            prompt.len(),
+            TracingState::Disabled,
+        );
+        let dec_exec = ExecutionContext::new(
+            model_ctx,
+            ExecutionPhase::Decode,
+            prompt.len(),
+            1,
+            TracingState::Disabled,
+        );
+
+        let mut base_session = MetalLlamaSession::try_new(&model, 64).unwrap();
+        let mut base_logits = vec![0.0f32; vocab_size];
+        base_session
+            .forward_last_logits_into(&prompt, 0, &mut base_logits)
+            .unwrap();
+
+        let mut cpu_runner = ExperimentRunner::new(MultiPatch);
+        let mut cache = crate::kv_cache::KVCache::new(
+            model.config.n_layers,
+            model.config.n_kv_heads,
+            model.config.head_dim,
+            model.config.max_seq_len,
+        );
+        let cpu_pre = model
+            .forward_last_logits_with_experiment(
+                &backend,
+                &prompt,
+                &mut cache,
+                0,
+                pre_exec,
+                &mut cpu_runner,
+            )
+            .unwrap();
+        let cpu_dec = model
+            .forward_last_logits_with_experiment(
+                &backend,
+                &[4],
+                &mut cache,
+                prompt.len(),
+                dec_exec,
+                &mut cpu_runner,
+            )
+            .unwrap();
+
+        let mut gpu_runner = ExperimentRunner::new(MultiPatch);
+        let mut gpu_session = MetalLlamaSession::try_new(&model, 64).unwrap();
+        let mut gpu_pre = vec![0.0f32; vocab_size];
+        gpu_session
+            .forward_last_logits_with_experiment(
+                &prompt,
+                0,
+                pre_exec,
+                &mut gpu_runner,
+                &mut gpu_pre,
+            )
+            .unwrap();
+        let mut gpu_dec = vec![0.0f32; vocab_size];
+        gpu_session
+            .forward_last_logits_with_experiment(
+                &[4],
+                prompt.len(),
+                dec_exec,
+                &mut gpu_runner,
+                &mut gpu_dec,
+            )
+            .unwrap();
+
+        assert_logits_close(cpu_pre.data(), &gpu_pre, "patched prefill logits", 0.02);
+        assert_logits_close(cpu_dec.data(), &gpu_dec, "patched decode logits", 0.02);
+
+        let diff_7 = (gpu_pre[7] - base_logits[7]).abs();
+        assert!(
+            diff_7 > 2.0,
+            "expected patched logit[7] to shift by ~3.0, got delta {diff_7}"
+        );
     }
 }

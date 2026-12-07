@@ -46,7 +46,7 @@ use cli_commands::{
 use cli_generation::{
     bail_dump_layers_unsupported, demo_mode, dump_last_logits, dump_layers_gemma4,
     interactive_mode, run_single_prompt, run_single_prompt_metal,
-    run_single_prompt_with_experiment,
+    run_single_prompt_metal_with_experiment, run_single_prompt_with_experiment,
 };
 use cli_probe::{run_probe_jobs, TensorDumpConfig};
 
@@ -319,7 +319,7 @@ pub(crate) struct Args {
     #[arg(long, default_value = "planned")]
     execution: String,
 
-    /// run Llama/Qwen generation on Apple Silicon Metal GPU (Q8_0/Q4_K/Q6_K/F16/BF16; requires `--features metal`)
+    /// run Llama/Qwen generation or hooked experiments on Apple Silicon Metal GPU (Q8_0/Q4_K/Q6_K/F16/BF16; requires `--features metal`)
     #[arg(
         long,
         conflicts_with_all = [
@@ -328,11 +328,7 @@ pub(crate) struct Args {
             "dump_logits",
             "dump_layers",
             "probe",
-            "trace",
-            "zero_layer_output",
-            "activation_stats",
-            "capture_activations",
-            "activation_patch"
+            "trace"
         ]
     )]
     metal: bool,
@@ -1173,15 +1169,27 @@ fn run_args(mut args: Args) -> anyhow::Result<()> {
                 let runner = runner
                     .as_mut()
                     .expect("experiment or capture requested in the arm condition");
-                run_single_prompt_with_experiment(
-                    &backend,
-                    &model,
-                    &tokenizer,
-                    &args,
-                    model_context,
-                    runner,
-                    Some(&cancel),
-                )?;
+                if args.metal {
+                    run_single_prompt_metal_with_experiment(
+                        &backend,
+                        &model,
+                        &tokenizer,
+                        &args,
+                        model_context,
+                        runner,
+                        Some(&cancel),
+                    )?;
+                } else {
+                    run_single_prompt_with_experiment(
+                        &backend,
+                        &model,
+                        &tokenizer,
+                        &args,
+                        model_context,
+                        runner,
+                        Some(&cancel),
+                    )?;
+                }
             } else if args.metal {
                 run_single_prompt_metal(&backend, &model, &tokenizer, &args, Some(&cancel))?;
             } else {
@@ -1260,6 +1268,9 @@ fn run_args(mut args: Args) -> anyhow::Result<()> {
                 let runner = runner
                     .as_mut()
                     .expect("experiment or capture requested in the arm condition");
+                if args.metal {
+                    anyhow::bail!("--metal is currently supported for llama/qwen3 models only");
+                }
                 run_single_prompt_with_experiment(
                     &backend,
                     &model,

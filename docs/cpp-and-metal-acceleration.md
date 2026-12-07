@@ -34,9 +34,19 @@ target/release/ember bench-decode \
   --metal \
   --metal-greedy \
   --metal-verify
+# Run a v0.5 experiment or layer/head/feature sweep on Metal GPU
+target/release/ember experiment run \
+  examples/experiments/morphology-layerwise-capture.toml \
+  --metal \
+  --output runs/morphology-metal
+
+target/release/ember experiment run \
+  examples/experiments/morphology-layer-sweep.toml \
+  --metal \
+  --output runs/morphology-sweep-metal
 ```
 
-CLI `--metal` explicitly conflicts with CPU-instrumented research modes (`--trace`, `--probe`, `--dump-logits`, `--dump-layers`, `--zero-layer-output`, `--activation-stats`, `--capture-activations`, `--activation-patch`, `--demo`, `--interactive`) so experiment provenance stays on the audited CPU paths.
+`ember experiment run --metal` (including `[sweep]` specs) and single-prompt `ember --metal` with `--capture-activations`, `--activation-patch`, `--zero-layer-output`, or `--activation-stats` support all seven semantic hook sites (`before-layer`, `before-o-proj` / `attention-heads`, `after-attention`, `after-mlp`, `after-layer`, `before-logits`, `after-logits`). Unhooked layers remain fused in a single Metal command buffer; hooked sites synchronize via unified shared memory (`MTLResourceStorageModeShared`) and de-fuse residual adds only where active. Metal experiment bundles remain offline-verifiable (`ember experiment verify`), record an explicit deterministic `metal-gpu` warning in `semantic-manifest.json`, and record the GPU device in `runtime.json`. `--metal` still conflicts with CPU-only diagnostic modes (`--trace`, `--probe`, `--dump-logits`, `--dump-layers`, `--demo`, `--interactive`, `--variant`, and `[attribution]`/`[probe]` bridge specs).
 
 ## Test environment
 
@@ -139,6 +149,11 @@ Extended `EmberMetalWeightDesc`, `MetalLlamaSession`, and `metal_kernels.metal` 
   - `metal_mixed_q4_k_q6_k_matches_cpu_prefill_decode_and_greedy_batch`: mixed `Q4_K`+`Q6_K` prefill (`M=17`, boundary tile + FlashAttention), 4 decode steps (`cos = 0.99988–0.99995`), and exact 4/4 token agreement for GPU-autonomous `decode_greedy_steps`.
   - `metal_qwen3_qk_norm_d128_half_matches_cpu`: `F16` + `BF16` weights with `SplitHalf` RoPE, `head_dim=128` (`kernel_gqa_attention_decode_d128`), and both `AfterRope` and `BeforeRope` QK-norm (`cos = 0.999999` prefill, `cos = 1.000000` / `rel = 0.00032` decode).
   - `metal_qwen25_qkv_biases_q8_matches_cpu`: `SplitHalf` RoPE + non-zero F32 `q/k/v` biases on both prefill and fused QKV decode (`cos = 0.99980–0.99987`).
+  - `metal_hooked_captures_all_seven_sites_match_cpu`: captures all 7 semantic hook sites across prefill and decode (`24` site captures, every capture `cos >= 0.9990`, logits `cos = 0.99988–0.99993`).
+  - `metal_hooked_interventions_match_cpu_causal_effects`: simultaneous `AfterMlp` zeroing, `BeforeOProj` single-head scaling, `AfterAttention` scaling, and `AfterLogits` shifting match CPU causal logits (`cos = 0.99987` prefill, `0.99967` decode).
+- **Real-model Metal experiment & sweep check (`Llama-3.2-1B-Instruct-Q8_0.gguf`, Apple M1 Pro):**
+  - `examples/experiments/morphology-layerwise-capture.toml --metal`: 100% token and text agreement vs CPU `reference`, all 32 captures across 16 layers at `cos = 0.9996–0.9999`, `154.5 ms` wall clock, 22/22 `verify` checks passed.
+  - `examples/experiments/morphology-layer-sweep.toml --metal`: 17 verified bundles (baseline + 16 layer-patching points reusing one `MetalLlamaSession`) in **2.2 s** after a `0.7 s` model load.
 
 Reproduce the Metal GPU parity suite and 1B `Q4_K_M` benchmark on Apple Silicon:
 

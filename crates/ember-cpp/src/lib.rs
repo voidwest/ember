@@ -191,6 +191,39 @@ pub mod metal {
     pub const DTYPE_F16: u32 = 3;
     pub const DTYPE_BF16: u32 = 4;
 
+    /// Hook stage IDs matching `EmberMetalHookStage`.
+    pub const STAGE_BEFORE_LAYER: u32 = 0;
+    pub const STAGE_BEFORE_O_PROJ: u32 = 1;
+    pub const STAGE_AFTER_ATTENTION: u32 = 2;
+    pub const STAGE_AFTER_MLP: u32 = 3;
+    pub const STAGE_AFTER_LAYER: u32 = 4;
+    pub const STAGE_BEFORE_LOGITS: u32 = 5;
+    pub const STAGE_AFTER_LOGITS: u32 = 6;
+
+    /// Per-layer hook bitmask flags matching `EmberMetalLayerHookBits`.
+    pub const LAYER_BEFORE_LAYER: u8 = 1 << 0;
+    pub const LAYER_BEFORE_O_PROJ: u8 = 1 << 1;
+    pub const LAYER_AFTER_ATTENTION: u8 = 1 << 2;
+    pub const LAYER_AFTER_MLP: u8 = 1 << 3;
+    pub const LAYER_AFTER_LAYER: u8 = 1 << 4;
+
+    /// Global hook bitmask flags matching `EmberMetalGlobalHookBits`.
+    pub const GLOBAL_BEFORE_LOGITS: u8 = 1 << 0;
+    pub const GLOBAL_AFTER_LOGITS: u8 = 1 << 1;
+
+    /// Synchronous C callback matching `EmberMetalHookCallback`.
+    pub type HookCallback = unsafe extern "C" fn(
+        user_data: *mut core::ffi::c_void,
+        stage: u32,
+        layer: u32,
+        data: *mut f32,
+        rows: u32,
+        cols: u32,
+        mutated: *mut u32,
+        err_buf: *mut u8,
+        err_cap: usize,
+    ) -> i32;
+
     /// Raw descriptor for one quantized or half-precision weight matrix (zero-copy mmap or owned bytes).
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -292,6 +325,19 @@ pub mod metal {
             start_pos: u32,
             n_steps: u32,
             tokens_out: *mut u32,
+            logits_out: *mut f32,
+            err_buf: *mut u8,
+            err_cap: usize,
+        ) -> i32;
+        fn ember_metal_llama_forward_hooked(
+            engine: *mut EngineHandle,
+            token_ids: *const u32,
+            n_tokens: u32,
+            start_pos: u32,
+            layer_masks: *const u8,
+            global_mask: u8,
+            callback: HookCallback,
+            user_data: *mut core::ffi::c_void,
             logits_out: *mut f32,
             err_buf: *mut u8,
             err_cap: usize,
@@ -450,6 +496,58 @@ pub mod metal {
                 start_pos,
                 n_steps,
                 tokens_out.as_mut_ptr(),
+                logits_out.as_mut_ptr(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(read_c_string(&err));
+        }
+        Ok(())
+    }
+
+    /// Run a forward pass over `token_ids` starting at `start_pos` with
+    /// selective per-layer / global hook callbacks on unified shared memory.
+    ///
+    /// # Safety
+    /// `handle` must be live and exclusively borrowed, `layer_masks.len()`
+    /// must match the model's `n_layers` (or be empty), `logits_out.len()`
+    /// must equal `vocab_size`, and `user_data` must be valid for the duration
+    /// of this call whenever `callback` is invoked.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "FFI hook bridge mirrors C ABI parameters explicitly"
+    )]
+    pub unsafe fn forward_hooked(
+        handle: *mut EngineHandle,
+        token_ids: &[u32],
+        start_pos: u32,
+        layer_masks: &[u8],
+        global_mask: u8,
+        callback: HookCallback,
+        user_data: *mut core::ffi::c_void,
+        logits_out: &mut [f32],
+    ) -> Result<(), String> {
+        let mut err = [0u8; 512];
+        let n_tokens = u32::try_from(token_ids.len())
+            .map_err(|_| "token batch length exceeds u32".to_string())?;
+        let masks_ptr = if layer_masks.is_empty() {
+            core::ptr::null()
+        } else {
+            layer_masks.as_ptr()
+        };
+        // SAFETY: caller upholds handle liveness, mask/logits lengths, and callback user_data validity.
+        let rc = unsafe {
+            ember_metal_llama_forward_hooked(
+                handle,
+                token_ids.as_ptr(),
+                n_tokens,
+                start_pos,
+                masks_ptr,
+                global_mask,
+                callback,
+                user_data,
                 logits_out.as_mut_ptr(),
                 err.as_mut_ptr(),
                 err.len(),

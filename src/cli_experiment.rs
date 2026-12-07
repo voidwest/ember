@@ -594,6 +594,11 @@ pub(crate) struct RunOutcome {
     pub prefix: Option<ember::v05::prefix::PrefixReuseRecord>,
 }
 
+/// Deterministic semantic-manifest warning recorded whenever an experiment
+/// bundle executes on Apple Silicon Metal GPU rather than the audited CPU path.
+pub(crate) const METAL_PROVENANCE_WARNING: &str =
+    "metal-gpu: executed on Apple Silicon Metal GPU (FP16 prefill/KV-cache numerics are close to, not bit-identical to, CPU reference)";
+
 /// Per-spec execution state: the authoritative plan the model now runs and
 /// the cross-bundle sources the spec's interventions consume.
 pub(crate) struct ActiveSpec {
@@ -608,6 +613,8 @@ pub(crate) struct ActiveSpec {
     /// The spec's feature dictionaries (ADR-0003), in spec order.
     pub dictionaries: Vec<Arc<ember::v05::dictionary::Dictionary>>,
     pub threads: usize,
+    /// Apple Silicon Metal GPU device name when executed with `--metal`.
+    pub metal_device: Option<String>,
 }
 
 /// Wall time and generated-token count accumulated over a run's inputs,
@@ -737,6 +744,7 @@ pub(crate) fn activate_spec(
         artifacts: std::collections::BTreeMap::new(),
         dictionaries,
         threads,
+        metal_device: None,
     })
 }
 
@@ -984,6 +992,7 @@ pub(crate) fn finish_bundle(
         threads: active.threads,
         prefix_reuse: prefix.as_ref().map(|record| record.to_json()),
         decode_batch: timing.decode.to_json(),
+        metal_device: active.metal_device.clone(),
     };
     let mut resolved_with_output = (*resolved).clone();
     resolved_with_output.output.directory = target.output_directory.to_path_buf();
@@ -997,6 +1006,14 @@ pub(crate) fn finish_bundle(
         ember::v05::dictionary::artifact_files(resolved, &active.dictionaries, &captured)
             .map_err(anyhow::Error::msg)?,
     );
+    let mut warnings: Vec<String> = active
+        .bundle_sources
+        .iter()
+        .flat_map(|source| source.warnings.iter().cloned())
+        .collect();
+    if active.metal_device.is_some() {
+        warnings.push(METAL_PROVENANCE_WARNING.to_string());
+    }
     let materials = BundleMaterials {
         spec_text: target.spec_text.to_string(),
         resolved: resolved_with_output,
@@ -1018,11 +1035,7 @@ pub(crate) fn finish_bundle(
         results: results.clone(),
         // Overrides a cross-bundle source needed are part of the result's
         // provenance (docs/interventions.md).
-        warnings: active
-            .bundle_sources
-            .iter()
-            .flat_map(|source| source.warnings.iter().cloned())
-            .collect(),
+        warnings,
         runtime,
         artifacts,
     };
@@ -1038,6 +1051,148 @@ pub(crate) fn finish_bundle(
         results,
         prefix,
     })
+}
+
+/// Execute a single resolved experiment on Apple Silicon Metal GPU.
+#[cfg(all(target_os = "macos", feature = "metal"))]
+pub(crate) fn execute_resolved_metal(
+    resolved: &ember::v05::spec::ExperimentSpecV1,
+    spec_text: &str,
+    output_directory: &std::path::Path,
+    k_strategy: KStrategy,
+    k_allow_fallback: bool,
+    retain_incomplete: bool,
+) -> anyhow::Result<(
+    PathBuf,
+    BundleIdentity,
+    ember::v05::verify::VerificationReport,
+    Vec<InputResult>,
+)> {
+    let mut prepared = prepare_run(resolved, k_strategy, k_allow_fallback)?;
+    let target = RunTarget {
+        resolved,
+        spec_text,
+        output_directory,
+        retain_incomplete,
+    };
+    let (outcome, _, _device) = run_targets_metal(&mut prepared, target, &[], None)?;
+    Ok((
+        outcome.path,
+        outcome.identity,
+        outcome.report,
+        outcome.results,
+    ))
+}
+
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+pub(crate) fn execute_resolved_metal(
+    _resolved: &ember::v05::spec::ExperimentSpecV1,
+    _spec_text: &str,
+    _output_directory: &std::path::Path,
+    _k_strategy: KStrategy,
+    _k_allow_fallback: bool,
+    _retain_incomplete: bool,
+) -> anyhow::Result<(
+    PathBuf,
+    BundleIdentity,
+    ember::v05::verify::VerificationReport,
+    Vec<InputResult>,
+)> {
+    anyhow::bail!("--metal requires macOS and building ember with --features metal")
+}
+
+/// Run a baseline target and any sweep/variant targets sequentially through one
+/// shared [`ember::metal::MetalLlamaSession`], reusing the compiled Metal
+/// pipelines and zero-copy mmap weight bindings across the entire run.
+#[cfg(all(target_os = "macos", feature = "metal"))]
+pub(crate) fn run_targets_metal(
+    prepared: &mut PreparedRun,
+    base: RunTarget<'_>,
+    targets: &[RunTarget<'_>],
+    cancel: Option<&ember::cancel::CancelToken>,
+) -> anyhow::Result<(RunOutcome, Vec<RunOutcome>, String)> {
+    let all_targets = std::iter::once(&base).chain(targets.iter());
+    let mut required_ctx = 16usize;
+    for target in all_targets {
+        anyhow::ensure!(
+            target.resolved.attribution.is_none() && target.resolved.probe.is_none(),
+            "--metal does not yet support [attribution] or [probe] bridge workflows; run them on CPU"
+        );
+        for input in &target.resolved.inputs {
+            let toks = prepared
+                .tokenizer
+                .encode(&input.text)
+                .context("failed to tokenize experiment input")?;
+            required_ctx =
+                required_ctx.max(toks.len() + target.resolved.generation.max_new_tokens + 1);
+        }
+    }
+    let context_limit = prepared.model.max_seq_len(&ember::backend::CpuBackend);
+    let session_ctx = required_ctx.min(context_limit);
+    let mut session = ember::metal::MetalLlamaSession::try_new(&prepared.model, session_ctx)
+        .map_err(anyhow::Error::msg)?;
+    let device_name = session.device_name();
+    eprintln!("experiment (metal): using {device_name} (kv_context={session_ctx})");
+
+    let run_one = |session: &mut ember::metal::MetalLlamaSession<'_>,
+                   target: &RunTarget<'_>|
+     -> anyhow::Result<RunOutcome> {
+        let mut active = activate_spec(prepared, target.resolved)?;
+        active.metal_device = Some(device_name.clone());
+        let mut results = Vec::with_capacity(target.resolved.inputs.len());
+        let mut timing = RunTiming::default();
+        let vocab_size = prepared.model.config.vocab_size;
+        for index in 0..target.resolved.inputs.len() {
+            let started = std::time::Instant::now();
+            let experiment = new_input_experiment(prepared, target.resolved, Some(&active), index)?;
+            let InputSetup {
+                input,
+                model_context,
+                seed,
+                context_limit,
+                mut runner,
+            } = input_setup(prepared, target.resolved, &experiment, None);
+            let generated_text = crate::cli_generation::generate_with_experiment_metal(
+                session,
+                vocab_size,
+                &mut runner,
+                model_context,
+                &prepared.tokenizer,
+                &input.text,
+                target.resolved.generation.max_new_tokens,
+                target.resolved.generation.temperature,
+                None,
+                None,
+                false,
+                context_limit,
+                seed,
+                cancel,
+            )?;
+            let mut guard = experiment.lock().expect("v05 experiment lock");
+            guard.set_generated_text(generated_text);
+            let result = guard.into_result().map_err(anyhow::Error::msg)?;
+            timing.add(started.elapsed(), &result);
+            results.push(result);
+        }
+        finish_bundle(prepared, target, &active, results, timing, None, cancel)
+    };
+
+    let base_outcome = run_one(&mut session, &base)?;
+    let mut point_outcomes = Vec::with_capacity(targets.len());
+    for target in targets {
+        point_outcomes.push(run_one(&mut session, target)?);
+    }
+    Ok((base_outcome, point_outcomes, device_name))
+}
+
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+pub(crate) fn run_targets_metal(
+    _prepared: &mut PreparedRun,
+    _base: RunTarget<'_>,
+    _targets: &[RunTarget<'_>],
+    _cancel: Option<&ember::cancel::CancelToken>,
+) -> anyhow::Result<(RunOutcome, Vec<RunOutcome>, String)> {
+    anyhow::bail!("--metal requires macOS and building ember with --features metal")
 }
 
 /// The commit recorded as `ember_commit` in every bundle this process

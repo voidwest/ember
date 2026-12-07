@@ -362,6 +362,205 @@ pub(crate) fn run_single_prompt_metal(
     anyhow::bail!("--metal requires macOS and building ember with --features metal")
 }
 
+#[cfg(all(target_os = "macos", feature = "metal"))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "application call path mirroring generate_with_experiment"
+)]
+pub(crate) fn generate_with_experiment_metal(
+    session: &mut ember::metal::MetalLlamaSession<'_>,
+    vocab_size: usize,
+    runner: &mut ExperimentRunner,
+    model_context: ModelContext<'_>,
+    tokenizer: &ember::tokenizer::EmberTokenizer,
+    prompt: &str,
+    max_tokens: usize,
+    temperature: f32,
+    top_k: Option<usize>,
+    top_p: Option<f32>,
+    benchmark: bool,
+    context_limit: usize,
+    rng_seed: Option<u64>,
+    cancel: Option<&CancelToken>,
+) -> anyhow::Result<String> {
+    let mut rng = match rng_seed {
+        Some(seed) => SeededRng::Std(Box::new(rand::rngs::StdRng::seed_from_u64(seed))),
+        None => SeededRng::Thread(rand::thread_rng()),
+    };
+
+    let all_tokens = tokenizer
+        .encode(prompt)
+        .context("failed to tokenize prompt")?;
+    if all_tokens.is_empty() {
+        anyhow::bail!("cannot generate from a prompt that produces no token IDs");
+    }
+    validate_token_ids_for_model(&all_tokens, vocab_size, "prompt")?;
+    let prompt_len = all_tokens.len();
+    let effective_limit = context_limit.min(session.max_context());
+    let _ = ensure_sequence_fits(prompt_len, max_tokens, effective_limit)?;
+
+    if cancelled_by(cancel) {
+        log::info!("generation cancelled before prefill");
+        return Err(anyhow::Error::new(Cancelled));
+    }
+
+    let pre_exec = ExecutionContext::new_with_token_ids(
+        model_context,
+        ExecutionPhase::Prefill,
+        0,
+        &all_tokens,
+        TracingState::Disabled,
+    );
+    runner.before_prefill(&pre_exec)?;
+
+    let mut logits = vec![0.0f32; vocab_size];
+    let prefill_start = benchmark.then(Instant::now);
+    session
+        .forward_last_logits_with_experiment(&all_tokens, 0, pre_exec, runner, &mut logits)
+        .map_err(anyhow::Error::msg)?;
+    if let Some((index, value)) = logits.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+        anyhow::bail!("Metal prefill logits contain non-finite value {value} at index {index}");
+    }
+    let prefill_elapsed = prefill_start.map(|s| s.elapsed());
+
+    let decode_start = benchmark.then(Instant::now);
+    let mut generated = Vec::with_capacity(max_tokens);
+    let mut decode_evaluations = 0usize;
+    let eos_ids = tokenizer.eos_token_ids();
+
+    for step in 0..max_tokens {
+        if cancelled_by(cancel) {
+            log::info!(
+                "generation cancelled after {} generated tokens",
+                generated.len()
+            );
+            return Err(anyhow::Error::new(Cancelled));
+        }
+
+        let next_token_usize = if temperature == 0.0 {
+            argmax_token(&logits)
+        } else {
+            sample_token(&logits, temperature, top_k, top_p, &mut rng)
+        };
+        let next_token = validate_generated_token(tokenizer, next_token_usize, vocab_size)?;
+        if eos_ids.contains(&next_token) {
+            log::info!("eos token reached after {} generated tokens", step);
+            break;
+        }
+        generated.push(next_token);
+
+        if !has_next_decode_evaluation(step, max_tokens) {
+            break;
+        }
+
+        let tok_slice = [next_token];
+        let dec_exec = ExecutionContext::new_with_token_ids(
+            model_context,
+            ExecutionPhase::Decode,
+            prompt_len + step,
+            &tok_slice,
+            TracingState::Disabled,
+        );
+        session
+            .forward_last_logits_with_experiment(
+                &tok_slice,
+                prompt_len + step,
+                dec_exec,
+                runner,
+                &mut logits,
+            )
+            .map_err(anyhow::Error::msg)?;
+        if let Some((index, value)) = logits.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+            anyhow::bail!("Metal decode logits contain non-finite value {value} at index {index}");
+        }
+        decode_evaluations += 1;
+    }
+
+    let output = tokenizer.decode(&generated)?;
+    if let (Some(prefill_elapsed), Some(decode_start)) = (prefill_elapsed, decode_start) {
+        let decode_elapsed = decode_start.elapsed();
+        let prefill_seconds = prefill_elapsed.as_secs_f64();
+        let decode_seconds = decode_elapsed.as_secs_f64();
+        eprintln!("--- benchmark (metal: {}) ---", session.device_name());
+        eprintln!(
+            "prefill: {} tokens in {:.3}ms -> {:.3} tok/s",
+            prompt_len,
+            prefill_seconds * 1000.0,
+            prompt_len as f64 / prefill_seconds
+        );
+        eprintln!(
+            "decode:  {} evals in {:.3}ms -> {:.3} eval/s",
+            decode_evaluations,
+            decode_seconds * 1000.0,
+            decode_evaluations as f64 / decode_seconds
+        );
+    }
+
+    let gen_ctx = GenerationContext::new(
+        model_context,
+        prompt_len,
+        generated.len(),
+        decode_evaluations,
+        TracingState::Disabled,
+        &all_tokens,
+        &generated,
+    );
+    runner.on_generation_complete(&gen_ctx)?;
+
+    Ok(output)
+}
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+pub(crate) fn run_single_prompt_metal_with_experiment(
+    backend: &CpuBackend,
+    model: &ember::llama::Llama<CpuBackend>,
+    tokenizer: &ember::tokenizer::EmberTokenizer,
+    args: &Args,
+    model_context: ModelContext<'_>,
+    runner: &mut ExperimentRunner,
+    cancel: Option<&CancelToken>,
+) -> anyhow::Result<()> {
+    let prompt_tokens = tokenizer
+        .encode(&args.prompt)
+        .context("failed to tokenize prompt")?;
+    let context_limit = effective_context_limit(backend, model, args);
+    let max_seq_len = ensure_sequence_fits(prompt_tokens.len(), args.max_tokens, context_limit)?;
+    let mut session =
+        ember::metal::MetalLlamaSession::try_new(model, max_seq_len).map_err(anyhow::Error::msg)?;
+    log::info!("metal backend active (hooked): {}", session.device_name());
+    let output = generate_with_experiment_metal(
+        &mut session,
+        model.vocab_size(backend),
+        runner,
+        model_context,
+        tokenizer,
+        &args.prompt,
+        args.max_tokens,
+        args.temperature,
+        args.top_k,
+        args.top_p,
+        args.benchmark,
+        context_limit,
+        args.seed,
+        cancel,
+    )?;
+    println!("{}", output);
+    Ok(())
+}
+
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+pub(crate) fn run_single_prompt_metal_with_experiment(
+    _backend: &CpuBackend,
+    _model: &ember::llama::Llama<CpuBackend>,
+    _tokenizer: &ember::tokenizer::EmberTokenizer,
+    _args: &Args,
+    _model_context: ModelContext<'_>,
+    _runner: &mut ExperimentRunner,
+    _cancel: Option<&CancelToken>,
+) -> anyhow::Result<()> {
+    anyhow::bail!("--metal requires macOS and building ember with --features metal")
+}
+
 /// run a curated demo showcasing the project.
 ///
 /// uses greedy sampling (temperature 0) for deterministic, repeatable output -

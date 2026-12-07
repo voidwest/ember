@@ -116,6 +116,10 @@ pub(crate) fn run_experiment_command(
         .clone()
         .unwrap_or_else(|| resolved.output.directory.clone());
     if !command.variants.is_empty() {
+        anyhow::ensure!(
+            !command.metal,
+            "--metal cannot be combined with --variant (CPU shared-prefix reuse); run a [sweep] spec with --metal instead"
+        );
         return run_with_variants(
             command,
             &spec_text,
@@ -125,14 +129,25 @@ pub(crate) fn run_experiment_command(
             k_allow_fallback,
         );
     }
-    let (path, identity, report, _results) = execute_resolved(
-        &resolved,
-        &spec_text,
-        &output_directory,
-        k_strategy,
-        k_allow_fallback,
-        command.retain_incomplete,
-    )?;
+    let (path, identity, report, _results) = if command.metal {
+        execute_resolved_metal(
+            &resolved,
+            &spec_text,
+            &output_directory,
+            k_strategy,
+            k_allow_fallback,
+            command.retain_incomplete,
+        )?
+    } else {
+        execute_resolved(
+            &resolved,
+            &spec_text,
+            &output_directory,
+            k_strategy,
+            k_allow_fallback,
+            command.retain_incomplete,
+        )?
+    };
     if !report.ok {
         anyhow::bail!(
             "bundle self-verification failed: {} check(s) failed",

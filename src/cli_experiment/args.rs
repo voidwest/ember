@@ -68,6 +68,12 @@ pub(crate) struct RunArgs {
     /// Do not sign, even when `EMBER_SIGN_KEY` is set.
     #[arg(long)]
     pub no_sign: bool,
+    /// Run Llama/Qwen experiment or sweep forward passes on Apple Silicon Metal GPU
+    /// (opt-in; requires `--features metal` on macOS). Bundles record an explicit
+    /// Metal GPU provenance warning since FP16 prefill/KV-cache numerics are close
+    /// to, not bit-identical to, CPU reference.
+    #[arg(long)]
+    pub metal: bool,
     /// Machine-readable output.
     #[arg(long)]
     pub json: bool,

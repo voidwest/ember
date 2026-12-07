@@ -238,23 +238,36 @@ pub(crate) fn run_sweep(
         })
         .collect();
     eprintln!(
-        "sweep: {} point(s) on a {}-layer model, baseline computed once",
+        "sweep: {} point(s) on a {}-layer model{}",
         points.len(),
-        n_layers
+        n_layers,
+        if command.metal {
+            " (Apple Silicon Metal GPU)"
+        } else {
+            ", baseline computed once"
+        }
     );
     let started = std::time::Instant::now();
-    let (base, _, outcomes) = crate::cli_experiment_shared::execute_shared(
-        &mut prepared,
-        RunTarget {
-            resolved: &baseline.resolved,
-            spec_text: &baseline.text,
-            output_directory: &baseline_dir,
-            retain_incomplete: command.retain_incomplete,
-        },
-        &[],
-        &targets,
-        None,
-    )?;
+    let base_target = RunTarget {
+        resolved: &baseline.resolved,
+        spec_text: &baseline.text,
+        output_directory: &baseline_dir,
+        retain_incomplete: command.retain_incomplete,
+    };
+    let (base, outcomes, metal_device) = if command.metal {
+        let (base, outcomes, device) =
+            crate::cli_experiment::run_targets_metal(&mut prepared, base_target, &targets, None)?;
+        (base, outcomes, Some(device))
+    } else {
+        let (base, _, outcomes) = crate::cli_experiment_shared::execute_shared(
+            &mut prepared,
+            base_target,
+            &[],
+            &targets,
+            None,
+        )?;
+        (base, outcomes, None)
+    };
     let compute_ms = started.elapsed().as_secs_f64() * 1000.0;
     for outcome in std::iter::once(&base).chain(outcomes.iter()) {
         anyhow::ensure!(
@@ -318,7 +331,7 @@ pub(crate) fn run_sweep(
     };
     manifest.sweep_hash = manifest.compute_hash();
 
-    let runtime = serde_json::json!({
+    let mut runtime = serde_json::json!({
         "timestamp": format!("epoch-seconds-{}", ember::extraction::unix_timestamp()),
         "model_load_ms": load_ms,
         "compute_ms": compute_ms,
@@ -333,6 +346,9 @@ pub(crate) fn run_sweep(
             }))
             .collect::<Vec<_>>(),
     });
+    if let (Some(device), Some(object)) = (metal_device.as_ref(), runtime.as_object_mut()) {
+        object.insert("metal".into(), serde_json::json!({ "device": device }));
+    }
     let write = |name: &str, bytes: &[u8]| -> anyhow::Result<()> {
         ember::atomic_file::atomic_write(out_dir.join(name), bytes)
             .with_context(|| format!("cannot write {}", out_dir.join(name).display()))

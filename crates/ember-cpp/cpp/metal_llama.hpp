@@ -140,4 +140,64 @@ int ember_metal_llama_decode_greedy_steps(
     std::size_t err_cap
 );
 
+// Semantic hook stage IDs matching `ActivationStage` in `ember-core`.
+enum EmberMetalHookStage : uint32_t {
+    EMBER_METAL_STAGE_BEFORE_LAYER    = 0,
+    EMBER_METAL_STAGE_BEFORE_O_PROJ   = 1,
+    EMBER_METAL_STAGE_AFTER_ATTENTION = 2,
+    EMBER_METAL_STAGE_AFTER_MLP       = 3,
+    EMBER_METAL_STAGE_AFTER_LAYER     = 4,
+    EMBER_METAL_STAGE_BEFORE_LOGITS   = 5,
+    EMBER_METAL_STAGE_AFTER_LOGITS    = 6,
+};
+
+// Bitmask flags for per-layer `layer_masks[l]`.
+enum EmberMetalLayerHookBits : uint8_t {
+    EMBER_METAL_LAYER_BEFORE_LAYER    = 1u << 0,
+    EMBER_METAL_LAYER_BEFORE_O_PROJ   = 1u << 1,
+    EMBER_METAL_LAYER_AFTER_ATTENTION = 1u << 2,
+    EMBER_METAL_LAYER_AFTER_MLP       = 1u << 3,
+    EMBER_METAL_LAYER_AFTER_LAYER     = 1u << 4,
+};
+
+// Bitmask flags for `global_mask`.
+enum EmberMetalGlobalHookBits : uint8_t {
+    EMBER_METAL_GLOBAL_BEFORE_LOGITS = 1u << 0,
+    EMBER_METAL_GLOBAL_AFTER_LOGITS  = 1u << 1,
+};
+
+// Synchronous hook callback invoked on unified shared f32 storage when a
+// selected hook site fires. `data` contains `rows * cols` contiguous floats.
+// Set `*mutated = 1` if `data` was modified in place; return 0 on success or
+// non-zero to abort the forward pass (writing a message into `err_buf`).
+typedef int (*EmberMetalHookCallback)(
+    void* user_data,
+    uint32_t stage,
+    uint32_t layer,
+    float* data,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t* mutated,
+    char* err_buf,
+    std::size_t err_cap
+);
+
+// Run a full forward pass with selective activation observation/intervention.
+// Unhooked layers remain fused in a single Metal command buffer; hooked sites
+// synchronize and de-fuse only where enabled by `layer_masks` / `global_mask`.
+// `layer_masks` must have length `n_layers` (or be null if no per-layer hooks).
+int ember_metal_llama_forward_hooked(
+    EmberMetalLlamaEngine* engine,
+    const uint32_t* token_ids,
+    uint32_t n_tokens,
+    uint32_t start_pos,
+    const uint8_t* layer_masks,
+    uint8_t global_mask,
+    EmberMetalHookCallback callback,
+    void* user_data,
+    float* logits_out,
+    char* err_buf,
+    std::size_t err_cap
+);
+
 } // extern "C"

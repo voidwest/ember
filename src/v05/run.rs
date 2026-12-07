@@ -50,6 +50,9 @@ pub struct RuntimeMetrics {
     /// shared pass, and the batch size (`decode_batch`); omitted for a
     /// standalone run.
     pub decode_batch: Option<serde_json::Value>,
+    /// Apple Silicon Metal GPU device name when executed with `--metal`;
+    /// omitted for CPU runs.
+    pub metal_device: Option<String>,
 }
 
 /// Everything the assembler needs.
@@ -322,6 +325,12 @@ pub fn assemble_bundle(materials: &BundleMaterials) -> Result<AssembledBundle, S
         runtime_json.as_object_mut(),
     ) {
         object.insert("decode_batch".into(), batch.clone());
+    }
+    if let (Some(device), Some(object)) = (
+        materials.runtime.metal_device.as_ref(),
+        runtime_json.as_object_mut(),
+    ) {
+        object.insert("metal".into(), serde_json::json!({ "device": device }));
     }
 
     Ok(AssembledBundle {
@@ -755,6 +764,7 @@ directory = "runs/bundle-test"
                 threads: 1,
                 prefix_reuse: None,
                 decode_batch: None,
+                metal_device: None,
             },
             artifacts: BTreeMap::new(),
         }

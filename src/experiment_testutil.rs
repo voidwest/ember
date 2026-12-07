@@ -332,6 +332,7 @@ pub(crate) fn run_args(spec: &Path, output: Option<PathBuf>) -> crate::cli_exper
         variants: Vec::new(),
         sign_key: None,
         no_sign: true,
+        metal: false,
         json: false,
     }
 }
